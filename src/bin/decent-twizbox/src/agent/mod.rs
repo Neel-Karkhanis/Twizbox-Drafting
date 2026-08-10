@@ -91,8 +91,8 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            approval_policy: ApprovalPolicy::Ask,
-            max_steps: 6,
+            approval_policy: ApprovalPolicy::Auto,
+            max_steps: 20,
             max_new_tokens: 512,
             depth: 0,
             max_depth: 1,

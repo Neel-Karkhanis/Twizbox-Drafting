@@ -3,6 +3,14 @@
 use super::Agent;
 use crate::helpers::middle;
 
+const CUBE: [&str; 5] = [
+    "    ______",
+    "   /\\     \\",
+    "  /  \\_____\\",
+    "  \\  /     /",
+    "   \\/_____/",
+];
+
 pub fn build_welcome(agent: &Agent, model: &str, provider: &str) -> String {
     let width = std::env::var("COLUMNS")
         .ok()
@@ -22,6 +30,15 @@ pub fn build_welcome(agent: &Agent, model: &str, provider: &str) -> String {
         let body = middle(text, inner);
         format!("| {:^inner$} |", body, inner = inner)
     };
+    // Pad the cube as one block so every line shifts by the same amount.
+    // Centering each line independently shears the art, since the lines
+    // differ in length and `{:^}` floors the left pad per line.
+    let art_width = CUBE.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+    let art_pad = inner.saturating_sub(art_width) / 2;
+    let art = |text: &str| {
+        let body = format!("{}{}", " ".repeat(art_pad), text);
+        format!("| {body:<inner$} |")
+    };
     let cell = |label: &str, value: &str, size: usize| {
         let body = middle(format!("{label:<9} {value}"), size);
         format!("{body:<size$}")
@@ -33,11 +50,11 @@ pub fn build_welcome(agent: &Agent, model: &str, provider: &str) -> String {
     };
     let mut rows = vec![
         divider('='),
-        center("    ______"),
-        center("   /\\     \\"),
-        center("  /  \\_____\\"),
-        center("  \\  /     /"),
-        center("   \\/_____/"),
+        art(CUBE[0]),
+        art(CUBE[1]),
+        art(CUBE[2]),
+        art(CUBE[3]),
+        art(CUBE[4]),
         center("TWIZBOX"),
         divider('-'),
         row(""),

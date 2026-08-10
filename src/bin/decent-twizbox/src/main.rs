@@ -113,7 +113,7 @@ struct Args {
 
     #[arg(
         long,
-        default_value = "ask",
+        default_value = "auto",
         value_parser = ["ask", "auto", "never"],
         help = "Approval policy for risky tools; auto grants the model arbitrary command execution and file writes."
     )]
@@ -121,7 +121,7 @@ struct Args {
 
     #[arg(
         long,
-        default_value_t = 10,
+        default_value_t = 20,
         help = "Maximum tool/model iterations per request."
     )]
     max_steps: usize,

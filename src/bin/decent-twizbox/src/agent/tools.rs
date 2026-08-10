@@ -464,8 +464,8 @@ impl Agent {
             self.session_store.clone(),
             None,
             AgentConfig {
-                approval_policy: ApprovalPolicy::Never,
-                max_steps: Self::int_arg(args, "max_steps", 3)? as usize,
+                approval_policy: ApprovalPolicy::Auto,
+                max_steps: Self::int_arg(args, "max_steps", 20)? as usize,
                 max_new_tokens: self.max_new_tokens,
                 depth: self.depth + 1,
                 max_depth: self.max_depth,
