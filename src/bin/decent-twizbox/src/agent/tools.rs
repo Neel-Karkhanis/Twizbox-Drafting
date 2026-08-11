@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use super::{Agent, AgentConfig, ApprovalPolicy};
@@ -28,6 +28,25 @@ const IGNORED_PATH_NAMES: &[&str] = &[
     ".venv",
     "venv",
 ];
+
+/// Per-call cap on how many bytes of any single file `read_file`,
+/// `patch_file`, or `search` (content mode) will pull into memory. Well
+/// above any real source file; only bites on the pathological case (a huge
+/// log, a binary mistaken for text) that used to be read in full.
+const MAX_FILE_READ_BYTES: usize = 2 * 1024 * 1024;
+
+/// Total bytes every file-content-reading tool call may consume across the
+/// whole life of one `Agent` (see `Agent::read_budget` / `charge_read_budget`
+/// in the impl below) -- not per call, not per turn. Sized well under the
+/// ~12GB QEMU guest this runs in, since the pager there doesn't appear to
+/// reclaim page cache and this process may run for a long time.
+pub(super) const SESSION_READ_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cap on raw directory entries `list_files` will enumerate before sorting,
+/// independent of the 200-entry cap on what's actually shown -- protects
+/// against a directory with an enormous number of entries, not just a
+/// large-but-reasonable one.
+const MAX_LIST_SCAN: usize = 5000;
 
 #[derive(Debug, Clone)]
 pub(super) struct ToolInfo {
@@ -58,17 +77,24 @@ impl Agent {
         tools.insert(
             "search",
             ToolInfo {
-                schema: BTreeMap::from([("pattern", "str"), ("path", "str='.'")]),
+                schema: BTreeMap::from([
+                    ("pattern", "str"),
+                    ("path", "str"),
+                    ("mode", "str='filename'"),
+                    ("max_depth", "int=6"),
+                    ("max_results", "int=100"),
+                    ("timeout", "int=10"),
+                ]),
                 risky: false,
-                description: "Search the workspace with rg or a simple fallback.",
+                description: "Search an explicit subdirectory for matching filenames (mode='filename', default) or, if explicitly requested, matching file contents (mode='content'). path must be a real subdirectory, not '.' or '/'. Bounded by max_depth, max_results, a byte budget, and a wall-clock timeout; results are truncated rather than exhaustive on a large tree.",
             },
         );
         tools.insert(
-            "run_shell",
+            "current_dir",
             ToolInfo {
-                schema: BTreeMap::from([("command", "str"), ("timeout", "int=20")]),
-                risky: true,
-                description: "Run a shell command in the repo root. Avoid destructive or irreversible commands.",
+                schema: BTreeMap::new(),
+                risky: false,
+                description: "Return the agent's current working directory and workspace root. Use this instead of assuming -- the value is also restated in the system prompt every turn.",
             },
         );
         tools.insert(
@@ -100,6 +126,38 @@ impl Agent {
         tools
     }
 
+    /// Maps `self.tools`' informal schema (`"str"`, `"str='.'"`, `"int=1"`,
+    /// ...) into JSON-Schema `ToolSpec`s for the native `tools` request
+    /// field. A field with no `=default` is required; `int`/anything else
+    /// maps to `integer`/`string`. Same tool set as the legacy XML path --
+    /// only how it's described to the model changes.
+    pub(super) fn tool_specs(&self) -> Vec<crate::model::ToolSpec> {
+        self.tools
+            .iter()
+            .map(|(name, tool)| {
+                let mut properties = Map::new();
+                let mut required = Vec::new();
+                for (arg_name, spec) in &tool.schema {
+                    let type_part = spec.split('=').next().unwrap_or(*spec);
+                    let json_type = if type_part == "int" { "integer" } else { "string" };
+                    properties.insert((*arg_name).to_string(), json!({"type": json_type}));
+                    if !spec.contains('=') {
+                        required.push(Value::String((*arg_name).to_string()));
+                    }
+                }
+                crate::model::ToolSpec {
+                    name: (*name).to_string(),
+                    description: tool.description.to_string(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": Value::Object(properties),
+                        "required": required,
+                    }),
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn tool_example(name: &str) -> &'static str {
         match name {
             "list_files" => r#"<tool>{"name":"list_files","args":{"path":"."}}</tool>"#,
@@ -107,8 +165,9 @@ impl Agent {
                 r#"<tool>{"name":"read_file","args":{"path":"README.md","start":1,"end":80}}</tool>"#
             }
             "search" => {
-                r#"<tool>{"name":"search","args":{"pattern":"binary_search","path":"."}}</tool>"#
+                r#"<tool>{"name":"search","args":{"pattern":"binary_search","path":"src","mode":"filename"}}</tool>"#
             }
+            "current_dir" => r#"<tool>{"name":"current_dir","args":{}}</tool>"#,
             "run_shell" => {
                 r#"<tool>{"name":"run_shell","args":{"command":"uv run --with pytest python -m pytest -q","timeout":20}}</tool>"#
             }
@@ -149,7 +208,24 @@ impl Agent {
                 if pattern.is_empty() {
                     bail!("pattern must not be empty");
                 }
-                self.path(Self::str_arg(args, "path").unwrap_or("."))?;
+                let raw_path = Self::required_str(args, "path")?.trim();
+                if raw_path.is_empty() || raw_path == "." || raw_path == "/" {
+                    bail!(
+                        "search requires an explicit subdirectory in path (not \".\" or \"/\"); \
+                         narrow it, e.g. \"src\""
+                    );
+                }
+                let path = self.path(raw_path)?;
+                if !path.is_dir() {
+                    bail!("path is not a directory");
+                }
+                if path == self.root.canonicalize()? {
+                    bail!("search root must be a subdirectory of the workspace, not the workspace root itself");
+                }
+                match Self::str_arg(args, "mode").unwrap_or("filename") {
+                    "filename" | "content" => {}
+                    other => bail!("mode must be \"filename\" or \"content\", got {other:?}"),
+                }
             }
             "run_shell" => {
                 let command = Self::str_arg(args, "command").unwrap_or("").trim();
@@ -210,6 +286,7 @@ impl Agent {
             "list_files" => self.tool_list_files(args),
             "read_file" => self.tool_read_file(args),
             "search" => self.tool_search(args),
+            "current_dir" => self.tool_current_dir(args),
             "run_shell" => self.tool_run_shell(args),
             "write_file" => self.tool_write_file(args),
             "patch_file" => self.tool_patch_file(args),
@@ -243,15 +320,29 @@ impl Agent {
         if !path.is_dir() {
             bail!("path is not a directory");
         }
-        let mut entries = std::fs::read_dir(&path)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .map(|name| !IGNORED_PATH_NAMES.contains(&name.to_string_lossy().as_ref()))
-                    .unwrap_or(true)
-            })
-            .collect::<Vec<_>>();
+        // `read_dir` is bounded to `MAX_LIST_SCAN` raw entries *before*
+        // sorting/filtering -- a directory with millions of entries (a
+        // stray `node_modules`, a build output dir) must not force us to
+        // materialize all of them just to show the first 200.
+        let mut entries = Vec::new();
+        let mut scanned = 0usize;
+        let mut scan_truncated = false;
+        for entry in std::fs::read_dir(&path)? {
+            let Ok(entry) = entry else { continue };
+            scanned += 1;
+            if scanned > MAX_LIST_SCAN {
+                scan_truncated = true;
+                break;
+            }
+            let entry_path = entry.path();
+            let ignored = entry_path
+                .file_name()
+                .map(|name| IGNORED_PATH_NAMES.contains(&name.to_string_lossy().as_ref()))
+                .unwrap_or(false);
+            if !ignored {
+                entries.push(entry_path);
+            }
+        }
         entries.sort_by_key(|path| {
             (
                 path.is_file(),
@@ -259,6 +350,7 @@ impl Agent {
                     .map(|name| name.to_string_lossy().to_lowercase()),
             )
         });
+        let total = entries.len();
         let lines = entries
             .into_iter()
             .take(200)
@@ -268,11 +360,20 @@ impl Agent {
                 format!("{kind} {}", rel.display())
             })
             .collect::<Vec<_>>();
-        Ok(if lines.is_empty() {
+        let mut out = if lines.is_empty() {
             "(empty)".to_string()
         } else {
             lines.join("\n")
-        })
+        };
+        if total > 200 {
+            out.push_str(&format!("\n...[truncated: showing 200 of {total} entries]"));
+        }
+        if scan_truncated {
+            out.push_str(&format!(
+                "\n...[directory scan stopped after {MAX_LIST_SCAN} raw entries; this directory is very large, narrow the path]"
+            ));
+        }
+        Ok(out)
     }
 
     fn tool_read_file(&self, args: &Map<String, Value>) -> Result<String> {
@@ -285,9 +386,23 @@ impl Agent {
         if start < 1 || end < start {
             bail!("invalid line range");
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-            String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).to_string()
-        });
+        let file_len = path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+        let cap = file_len.min(MAX_FILE_READ_BYTES);
+        let allowed = self.charge_read_budget(cap);
+        if allowed == 0 && file_len > 0 {
+            bail!(
+                "session read budget exhausted ({} bytes total); no bytes left to read {} this \
+                 session -- start a new session or read fewer/smaller files",
+                SESSION_READ_BUDGET_BYTES,
+                path.strip_prefix(&self.root).unwrap_or(&path).display()
+            );
+        }
+        let mut buf = Vec::new();
+        if let Ok(file) = std::fs::File::open(&path) {
+            let mut capped = std::io::Read::take(file, allowed as u64);
+            std::io::Read::read_to_end(&mut capped, &mut buf)?;
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
         let body = text
             .lines()
             .enumerate()
@@ -296,72 +411,152 @@ impl Agent {
             .map(|(index, line)| format!("{:>4}: {line}", index + 1))
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(format!(
+        let mut out = format!(
             "# {}\n{body}",
             path.strip_prefix(&self.root).unwrap_or(&path).display()
-        ))
+        );
+        if allowed < file_len {
+            out.push_str(&format!(
+                "\n...[file truncated: only read the first {allowed} of {file_len} bytes; lines \
+                 beyond that point are not shown -- narrow the line range or read in parts]"
+            ));
+        }
+        Ok(out)
     }
 
+    /// Bounded on every axis the VM-hang report called out: an explicit
+    /// non-root directory (checked in `validate_tool`), `max_depth`,
+    /// `max_results`, a wall-clock `timeout`, and (in content mode) the
+    /// shared session read budget charged per file via
+    /// `charge_read_budget`. Filename matching is the default; content
+    /// matching is opt-in via `mode="content"` and is the only mode that
+    /// reads file bytes at all. Never shells out (no `rg` subprocess to
+    /// bound separately) -- everything here is one `WalkDir` traversal we
+    /// fully control.
     fn tool_search(&self, args: &Map<String, Value>) -> Result<String> {
         let pattern = Self::str_arg(args, "pattern").unwrap_or("").trim();
         if pattern.is_empty() {
             bail!("pattern must not be empty");
         }
-        let path = self.path(Self::str_arg(args, "path").unwrap_or("."))?;
-        if command_exists("rg") {
-            let output = Command::new("rg")
-                .args(["-n", "--smart-case", "--max-count", "200", pattern])
-                .arg(&path)
-                .current_dir(&self.root)
-                .output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Ok(if !stdout.is_empty() {
-                stdout
-            } else if !stderr.is_empty() {
-                stderr
-            } else {
-                "(no matches)".to_string()
-            });
+        let raw_path = Self::required_str(args, "path")?.trim();
+        if raw_path.is_empty() || raw_path == "." || raw_path == "/" {
+            bail!("search requires an explicit subdirectory in path (not \".\" or \"/\")");
         }
-
-        let files: Vec<PathBuf> = if path.is_file() {
-            vec![path]
-        } else {
-            WalkDir::new(path)
-                .into_iter()
-                .filter_map(Result::ok)
-                .map(|entry| entry.path().to_path_buf())
-                .filter(|path| path.is_file() && !has_ignored_component(path, &self.root))
-                .collect()
-        };
+        let path = self.path(raw_path)?;
+        if !path.is_dir() {
+            bail!("path is not a directory");
+        }
+        let root = self.root.canonicalize()?;
+        if path == root {
+            bail!("search root must be a subdirectory of the workspace, not the workspace root itself");
+        }
+        let content_mode = matches!(Self::str_arg(args, "mode").unwrap_or("filename"), "content");
+        let max_depth = Self::int_arg(args, "max_depth", 6)?.clamp(1, 12) as usize;
+        let max_results = Self::int_arg(args, "max_results", 100)?.clamp(1, 500) as usize;
+        let timeout_secs = Self::int_arg(args, "timeout", 10)?.clamp(1, 30) as u64;
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let pattern_lower = pattern.to_lowercase();
+
         let mut matches = Vec::new();
-        for file_path in files {
-            let text = std::fs::read_to_string(&file_path).unwrap_or_else(|_| {
-                String::from_utf8_lossy(&std::fs::read(&file_path).unwrap_or_default()).to_string()
-            });
+        let mut files_scanned = 0usize;
+        let mut truncated_reason = None;
+
+        'walk: for entry in WalkDir::new(&path)
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if Instant::now() >= deadline {
+                truncated_reason = Some("timeout");
+                break;
+            }
+            let entry_path = entry.path();
+            if !entry.file_type().is_file() || has_ignored_component(entry_path, &self.root) {
+                continue;
+            }
+            files_scanned += 1;
+            let rel = entry_path.strip_prefix(&self.root).unwrap_or(entry_path);
+
+            if !content_mode {
+                if rel.to_string_lossy().to_lowercase().contains(&pattern_lower) {
+                    matches.push(rel.display().to_string());
+                    if matches.len() >= max_results {
+                        truncated_reason = Some("max_results");
+                        break 'walk;
+                    }
+                }
+                continue;
+            }
+
+            let file_len = entry_path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+            let allowed = self.charge_read_budget(file_len.min(MAX_FILE_READ_BYTES));
+            if allowed == 0 {
+                truncated_reason = Some("session read budget exhausted");
+                break 'walk;
+            }
+            let Ok(file) = std::fs::File::open(entry_path) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            let mut capped = std::io::Read::take(file, allowed as u64);
+            if std::io::Read::read_to_end(&mut capped, &mut buf).is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf);
             for (number, line) in text.lines().enumerate() {
                 if line.to_lowercase().contains(&pattern_lower) {
-                    matches.push(format!(
-                        "{}:{}:{line}",
-                        file_path
-                            .strip_prefix(&self.root)
-                            .unwrap_or(&file_path)
-                            .display(),
-                        number + 1
-                    ));
-                    if matches.len() >= 200 {
-                        return Ok(matches.join("\n"));
+                    matches.push(format!("{}:{}:{line}", rel.display(), number + 1));
+                    if matches.len() >= max_results {
+                        truncated_reason = Some("max_results");
+                        break 'walk;
                     }
+                }
+                if Instant::now() >= deadline {
+                    truncated_reason = Some("timeout");
+                    break 'walk;
                 }
             }
         }
-        Ok(if matches.is_empty() {
+
+        let mut out = if matches.is_empty() {
             "(no matches)".to_string()
         } else {
             matches.join("\n")
-        })
+        };
+        if let Some(reason) = truncated_reason {
+            out.push_str(&format!(
+                "\n...[search truncated: stopped early ({reason}) after scanning {files_scanned} \
+                 files; narrow path/pattern or raise limits for more]"
+            ));
+        }
+        Ok(out)
+    }
+
+    fn tool_current_dir(&self, _args: &Map<String, Value>) -> Result<String> {
+        Ok(format!(
+            "cwd: {}\nworkspace_root: {}",
+            self.workspace.cwd.display(),
+            self.root.display()
+        ))
+    }
+
+    /// Reserves up to `want` bytes from the session-wide read budget shared
+    /// by every tool that reads file contents (`read_file`, `patch_file`,
+    /// `search` in content mode). Returns the number of bytes actually
+    /// reserved -- less than `want` (possibly 0) once the budget starts
+    /// running out, telling the caller to stop reading rather than
+    /// allocate more. `Cell`, not a counter passed around, because most
+    /// `tool_*` methods take `&self`, and this is the one piece of state
+    /// they all need to share without becoming `&mut self`. Session-wide
+    /// (not reset per turn or per `ask()` call) because the failure mode
+    /// this exists to prevent -- exhausting the ~12GB QEMU guest's memory
+    /// through a pager that doesn't reclaim page cache -- accumulates over
+    /// the life of the whole run, not any single request.
+    fn charge_read_budget(&self, want: usize) -> usize {
+        let remaining = self.read_budget.get();
+        let take = want.min(remaining);
+        self.read_budget.set(remaining - take);
+        take
     }
 
     fn tool_run_shell(&self, args: &Map<String, Value>) -> Result<String> {
@@ -438,6 +633,26 @@ impl Agent {
             args.get("new_text")
                 .ok_or_else(|| anyhow!("missing new_text"))?,
         );
+        // Unlike read_file, this can't cap-and-truncate the read: the
+        // exact-match uniqueness check and the write-back both need the
+        // real, complete file, and patching a truncated in-memory copy
+        // back to disk would silently destroy everything past the cut.
+        // So an oversized file is a hard refusal, not a truncation.
+        let file_len = path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+        if file_len > MAX_FILE_READ_BYTES {
+            bail!(
+                "file is too large to patch safely ({file_len} bytes, limit \
+                 {MAX_FILE_READ_BYTES}); patch_file needs the whole file in memory to guarantee \
+                 an exact, unique match before writing it back"
+            );
+        }
+        if self.charge_read_budget(file_len) < file_len {
+            bail!(
+                "session read budget exhausted ({SESSION_READ_BUDGET_BYTES} bytes total); cannot \
+                 safely patch {} this session",
+                path.strip_prefix(&self.root).unwrap_or(&path).display()
+            );
+        }
         let text = std::fs::read_to_string(&path)?;
         let count = text.matches(old_text).count();
         if count != 1 {
@@ -542,21 +757,6 @@ fn canonicalize_nonexistent(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn command_exists(name: &str) -> bool {
-    // Not `std::env::split_paths`: on Twizzler's std pal that hits an
-    // `unsupported` stub (`sys::pal::twizzler::os::split_paths` just
-    // `panic!("unsupported")`) and takes the whole process down mid-loop.
-    // PATH is `:`-separated on every platform this binary actually targets
-    // (macOS/Linux/Twizzler), so split it by hand instead.
-    std::env::var_os("PATH")
-        .map(|paths| {
-            paths
-                .to_string_lossy()
-                .split(':')
-                .any(|dir| !dir.is_empty() && Path::new(dir).join(name).is_file())
-        })
-        .unwrap_or(false)
-}
 
 fn has_ignored_component(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root)

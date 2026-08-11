@@ -126,7 +126,10 @@ pub(super) fn unfinished_action_notice(reply: &str) -> String {
 /// Deliberately loose (verb + noun co-occurrence, no parsing of which file)
 /// -- false positives just mean the model gets the stricter nudge and has
 /// to make an actual tool call or drop the claim, which is always safe.
-fn claims_file_action(reply: &str) -> bool {
+/// `pub(super)` (not just used internally by `unfinished_action_notice`
+/// above) because `agent::chat`'s native tool-calling loop needs the same
+/// check for its own equivalent nudge.
+pub(super) fn claims_file_action(reply: &str) -> bool {
     let lower = reply.to_lowercase();
     let verbs = [
         "creat", "wrote", "written", "writ", "sav", "generat", "modif", "updat", "patch", "edit",

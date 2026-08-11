@@ -142,6 +142,12 @@ struct Args {
 
     #[arg(long, default_value_t = 0.9, help = "Top-p sampling value sent to the model.")]
     top_p: f64,
+
+    #[arg(
+        long,
+        help = "Log serialized request messages and raw response bodies (truncated to 4KB each) to stderr before parsing. Only implemented for --provider openrouter. Not an env var -- std::env-based config has sharp edges on Twizzler's std pal."
+    )]
+    raw: bool,
 }
 
 /// Model name to use if `--model` wasn't given: the CLI flag wins, then the
@@ -187,6 +193,7 @@ fn build_model_client(args: &Args) -> Result<Arc<dyn ModelClient>> {
                 args.temperature,
                 args.top_p,
                 args.timeout,
+                args.raw,
             )))
         }
     }

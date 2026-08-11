@@ -12,11 +12,13 @@
 //! calls. Every step is appended to the session's history and persisted
 //! immediately so a crash never loses more than the in-flight step.
 
+mod chat;
 mod parse;
 mod prompt;
 mod tools;
 mod welcome;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -82,6 +84,12 @@ pub struct Agent {
     /// used to catch the model claiming a file change it never actually
     /// made -- see the harness notice appended in `ask()`.
     mutated_paths: Vec<String>,
+    /// Remaining bytes of file content this `Agent` may still read across
+    /// `read_file`, `patch_file`, and `search` (content mode), combined.
+    /// Set once at construction, never reset -- see
+    /// `tools::charge_read_budget` for why this is session-wide rather than
+    /// per-call or per-turn. `Cell` because those methods take `&self`.
+    read_budget: Cell<usize>,
 }
 
 pub struct AgentConfig {
@@ -143,6 +151,7 @@ impl Agent {
             prefix: String::new(),
             session_path: std::path::PathBuf::new(),
             mutated_paths: Vec::new(),
+            read_budget: Cell::new(tools::SESSION_READ_BUDGET_BYTES),
         };
         agent.prefix = agent.build_prefix();
         agent.session_path = agent.session_store.save(&agent.session)?;
@@ -258,6 +267,14 @@ impl Agent {
             content: user_message.to_string(),
             created_at: now(),
         })?;
+
+        // Backends with real native tool-calling (currently OpenRouter/
+        // Kimi) get the structured chat loop in `agent::chat`; everything
+        // else (Ollama, tests) falls through to the legacy flat-prompt
+        // `<tool>`/`<final>` XML loop below, completely unchanged.
+        if self.model_client.supports_chat() {
+            return self.ask_native(user_message);
+        }
 
         let mut tool_steps = 0;
         let mut attempts = 0;
@@ -413,17 +430,19 @@ impl Agent {
             .all(|item| item.name.as_deref() == Some(name) && &item.args == args)
     }
 
-    /// Runs the model call on a background thread and prints a spinner to
-    /// stderr (so it never pollutes stdout/redirected output) until it
-    /// finishes. Every `ModelClient` is `Send + Sync`, so this is just a
-    /// channel handoff -- no shared state to worry about.
-    fn complete_with_spinner(&self, prompt: &str) -> Result<String> {
+    /// Runs `task` on a background thread and prints a spinner to stderr
+    /// (so it never pollutes stdout/redirected output) until it finishes.
+    /// Shared by both the legacy `complete()` path and the native `chat()`
+    /// path (see `agent::chat`) -- `task` owns everything it needs, so this
+    /// is just a channel handoff with no shared state to worry about.
+    fn run_with_spinner<T, F>(&self, task: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
-        let client = Arc::clone(&self.model_client);
-        let prompt = prompt.to_string();
-        let max_new_tokens = self.max_new_tokens;
         std::thread::spawn(move || {
-            let _ = tx.send(client.complete(&prompt, max_new_tokens));
+            let _ = tx.send(task());
         });
 
         let frames = ['|', '/', '-', '\\'];
@@ -444,6 +463,13 @@ impl Agent {
         eprint!("\r{}\r", " ".repeat(20));
         let _ = io::stderr().flush();
         result
+    }
+
+    fn complete_with_spinner(&self, prompt: &str) -> Result<String> {
+        let client = Arc::clone(&self.model_client);
+        let prompt = prompt.to_string();
+        let max_new_tokens = self.max_new_tokens;
+        self.run_with_spinner(move || client.complete(&prompt, max_new_tokens))
     }
 
     fn approve(&self, name: &str, args: &Map<String, Value>) -> bool {
@@ -473,5 +499,137 @@ impl Agent {
         self.session.memory = Memory::default();
         self.session_store.save(&self.session)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    //! Exercises the tool-layer changes end to end through the real
+    //! `Agent::ask()` loop with `FakeModelClient`: `run_shell` hidden from
+    //! the catalogue but still dispatchable if forced, bounded `search`
+    //! rejecting "." and finding filenames in an explicit subdir, and
+    //! `current_dir`.
+
+    use super::*;
+    use crate::model::FakeModelClient;
+
+    fn build_agent(dir: &std::path::Path, outputs: Vec<String>) -> Agent {
+        let workspace = WorkspaceContext::build(dir);
+        let store = SessionStore::new(dir.join(".twizbox").join("sessions")).unwrap();
+        let model: Arc<dyn ModelClient> = Arc::new(FakeModelClient::new(outputs));
+        Agent::new(model, workspace, store, None, AgentConfig {
+            approval_policy: ApprovalPolicy::Auto,
+            ..AgentConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn tempdir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("twizbox-smoke-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn run_shell_is_hidden_but_current_dir_works() {
+        let dir = tempdir("run-shell");
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"current_dir","args":{}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        assert!(!agent.build_prefix().contains("run_shell"));
+        let answer = agent.ask("what dir are we in?").unwrap();
+        assert!(answer.contains("done"));
+
+        // Dropping run_shell from `build_tools()` doesn't just hide it from
+        // the prompt -- `run_tool`'s `self.tools.get(name)` check (mod.rs)
+        // means it's fully unreachable too, same as any other unknown tool
+        // name, even if the model tries it anyway. The Rust implementation
+        // (`tool_run_shell`) is still there, just dead from the model's
+        // point of view.
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"run_shell","args":{"command":"echo hi"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("run echo hi").unwrap();
+        let unreachable = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("unknown tool 'run_shell'"));
+        assert!(unreachable, "expected run_shell to be unreachable, not just unadvertised");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_rejects_dot_and_finds_filenames_in_explicit_subdir() {
+        let dir = tempdir("search");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/needle.rs"), "fn main() {}").unwrap();
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"."}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent.ask("search for needle").unwrap();
+        let rejected = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("explicit subdirectory"));
+        assert!(rejected, "expected the \".\" search root to be rejected");
+
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"src"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("search for needle in src").unwrap();
+        let found = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("needle.rs"));
+        assert!(found, "expected search to find src/needle.rs by filename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhausted_read_budget_blocks_further_reads() {
+        let dir = tempdir("budget");
+        std::fs::write(dir.join("a.txt"), "hello world").unwrap();
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"read_file","args":{"path":"a.txt"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        // Simulate a session that has already spent almost its whole
+        // budget on earlier turns, rather than actually reading 32MB here.
+        agent.read_budget.set(0);
+        let _ = agent.ask("read a.txt").unwrap();
+        let blocked = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("session read budget exhausted"));
+        assert!(blocked, "expected read_file to refuse once the shared budget hit 0");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
