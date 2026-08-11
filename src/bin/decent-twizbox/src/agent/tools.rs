@@ -543,8 +543,18 @@ fn canonicalize_nonexistent(path: &Path) -> Result<PathBuf> {
 }
 
 fn command_exists(name: &str) -> bool {
+    // Not `std::env::split_paths`: on Twizzler's std pal that hits an
+    // `unsupported` stub (`sys::pal::twizzler::os::split_paths` just
+    // `panic!("unsupported")`) and takes the whole process down mid-loop.
+    // PATH is `:`-separated on every platform this binary actually targets
+    // (macOS/Linux/Twizzler), so split it by hand instead.
     std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|path| path.join(name).is_file()))
+        .map(|paths| {
+            paths
+                .to_string_lossy()
+                .split(':')
+                .any(|dir| !dir.is_empty() && Path::new(dir).join(name).is_file())
+        })
         .unwrap_or(false)
 }
 

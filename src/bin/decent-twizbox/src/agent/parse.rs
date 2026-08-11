@@ -94,11 +94,46 @@ fn retry_notice(problem: Option<&str>) -> String {
 /// reply is untagged too, `mod.rs` gives up nudging and accepts it as the
 /// final answer -- this must never loop forever for models that just don't
 /// use tags for plain chat.
-pub(super) fn unfinished_action_notice() -> String {
-    "Runtime notice: that reply described an action without taking it. If you intend to use a \
-     tool, respond now with the actual <tool>...</tool> call instead of describing it. If that \
-     was actually your complete answer, resend it wrapped in <final>...</final>."
-        .to_string()
+///
+/// The `<final>` escape hatch is withheld when the reply itself asserts a
+/// file was created/written/modified: that phrasing is exactly the
+/// claim-without-action pattern this notice exists to catch, and offering
+/// "just resend it under <final>" would let the model launder the same
+/// false claim straight through. In that case the only valid continuation
+/// is the real `<tool>` call. (The loop still only nudges once per `ask()`
+/// call -- see `nudged_untagged_reply` in `mod.rs` -- so a model that
+/// ignores this and replies untagged again is still accepted as final on
+/// the next turn, not looped forever; `mod.rs`'s mutation ledger then
+/// catches that case too by appending its own harness notice.)
+pub(super) fn unfinished_action_notice(reply: &str) -> String {
+    if claims_file_action(reply) {
+        "Runtime notice: that reply claimed a file was created, written, patched, or otherwise \
+         modified, but no <tool> call was made -- nothing was actually changed. Resending that \
+         claim under <final> will not make it true. Respond now with the actual \
+         <tool>...</tool> call (write_file or patch_file) that performs the change, or, if no \
+         file change is actually needed, say so plainly instead of describing one that didn't \
+         happen."
+            .to_string()
+    } else {
+        "Runtime notice: that reply described an action without taking it. If you intend to use a \
+         tool, respond now with the actual <tool>...</tool> call instead of describing it. If that \
+         was actually your complete answer, resend it wrapped in <final>...</final>."
+            .to_string()
+    }
+}
+
+/// Heuristic for "this text claims a file was created/written/modified".
+/// Deliberately loose (verb + noun co-occurrence, no parsing of which file)
+/// -- false positives just mean the model gets the stricter nudge and has
+/// to make an actual tool call or drop the claim, which is always safe.
+fn claims_file_action(reply: &str) -> bool {
+    let lower = reply.to_lowercase();
+    let verbs = [
+        "creat", "wrote", "written", "writ", "sav", "generat", "modif", "updat", "patch", "edit",
+        "add", "chang",
+    ];
+    let nouns = ["file", "script", ".py", ".rs", ".js", ".ts", ".md", ".json", ".toml", ".yaml", ".txt"];
+    verbs.iter().any(|verb| lower.contains(verb)) && nouns.iter().any(|noun| lower.contains(noun))
 }
 
 fn parse_xml_tool(raw: &str) -> Option<(String, Map<String, Value>)> {

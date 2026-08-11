@@ -77,6 +77,11 @@ pub struct Agent {
     tools: BTreeMap<&'static str, ToolInfo>,
     prefix: String,
     session_path: std::path::PathBuf,
+    /// Paths successfully written by `tool_write_file` / `tool_patch_file`
+    /// during the current `ask()` turn. Cleared at the top of `ask()` and
+    /// used to catch the model claiming a file change it never actually
+    /// made -- see the harness notice appended in `ask()`.
+    mutated_paths: Vec<String>,
 }
 
 pub struct AgentConfig {
@@ -137,6 +142,7 @@ impl Agent {
             tools,
             prefix: String::new(),
             session_path: std::path::PathBuf::new(),
+            mutated_paths: Vec::new(),
         };
         agent.prefix = agent.build_prefix();
         agent.session_path = agent.session_store.save(&agent.session)?;
@@ -241,6 +247,7 @@ impl Agent {
     }
 
     pub fn ask(&mut self, user_message: &str) -> Result<String> {
+        self.mutated_paths.clear();
         if self.session.memory.task.is_empty() {
             self.session.memory.task = clip(user_message.trim(), 300);
         }
@@ -287,18 +294,28 @@ impl Agent {
                         created_at: now(),
                     })?;
                 }
-                ParsedResponse::Untagged(_) if !nudged_untagged_reply => {
+                ParsedResponse::Untagged(ref reply) if !nudged_untagged_reply => {
                     nudged_untagged_reply = true;
                     self.record(HistoryItem {
-                        role: "assistant".to_string(),
+                        // Not "assistant" -- this is a harness-generated
+                        // nudge, not something the model said. Recording it
+                        // as "assistant" let the model see itself asserting
+                        // the notice and simply repeat its claim back under
+                        // <final>. "system" renders distinctly in
+                        // `history_text` and makes clear this came from us.
+                        role: "system".to_string(),
                         name: None,
                         args: Map::new(),
-                        content: parse::unfinished_action_notice(),
+                        content: parse::unfinished_action_notice(reply),
                         created_at: now(),
                     })?;
                 }
                 ParsedResponse::Final(payload) | ParsedResponse::Untagged(payload) => {
-                    let final_answer = payload.trim().to_string();
+                    let mut final_answer = payload.trim().to_string();
+                    if self.mutated_paths.is_empty() {
+                        final_answer
+                            .push_str("\n\n[harness: no files were created or modified this turn]");
+                    }
                     self.record(HistoryItem {
                         role: "assistant".to_string(),
                         name: None,
@@ -346,13 +363,39 @@ impl Agent {
             );
         }
         if tool.risky && !self.approve(name, args) {
-            return format!("error: approval denied for {name}");
+            return format!(
+                "TOOL DENIED — NOTHING WAS WRITTEN. {name} {}",
+                serde_json::to_string(&Value::Object(args.clone()))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
         }
+        eprintln!("[tool] -> {name} {}", Self::tool_activity_target(args));
         let result = self.dispatch_tool(name, args);
+        eprintln!("[tool] <- {name} {}", if result.is_ok() { "ok" } else { "error" });
         match result {
-            Ok(output) => clip(output, crate::helpers::MAX_TOOL_OUTPUT),
+            Ok(output) => {
+                if matches!(name, "write_file" | "patch_file")
+                    && let Some(path) = args.get("path").and_then(Value::as_str)
+                {
+                    self.mutated_paths.push(path.to_string());
+                }
+                clip(output, crate::helpers::MAX_TOOL_OUTPUT)
+            }
             Err(error) => format!("error: tool {name} failed: {error}"),
         }
+    }
+
+    /// Best-effort one-line description of what a tool call targets, for
+    /// the stderr activity echo -- the path for file tools, the command for
+    /// `run_shell`, the pattern for `search`, etc. Never the full args blob;
+    /// this is meant to be skimmed while the model is thinking, not parsed.
+    fn tool_activity_target(args: &Map<String, Value>) -> String {
+        for key in ["path", "command", "pattern", "task"] {
+            if let Some(value) = args.get(key).and_then(Value::as_str) {
+                return value.to_string();
+            }
+        }
+        String::new()
     }
 
     fn repeated_tool_call(&self, name: &str, args: &Map<String, Value>) -> bool {
