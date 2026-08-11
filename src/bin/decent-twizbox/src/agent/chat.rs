@@ -21,6 +21,7 @@
 //! per-step cost only grows with the calls made in *this* chain, not with
 //! total session history.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -31,6 +32,8 @@ use super::parse;
 use crate::helpers::{clip, now};
 use crate::model::{ChatMessage, ChatReply, ToolCall, ToolSpec};
 use crate::session::HistoryItem;
+
+const SESSION_NATIVE_TOOL_READ_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 impl Agent {
     pub(super) fn ask_native(&mut self, _user_message: &str) -> Result<String> {
@@ -99,9 +102,18 @@ impl Agent {
                 reply.reasoning,
             ));
 
+            let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
             for call in &tool_calls {
-                tool_steps += 1;
-                let result = self.run_native_tool_call(call)?;
+                let key = (call.name.clone(), call.raw_arguments.clone());
+                let result = match seen.get(&key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        tool_steps += 1;
+                        let r = self.run_native_tool_call(call)?;
+                        seen.insert(key, r.clone());
+                        r
+                    }
+                };
                 messages.push(ChatMessage::tool_result(call.id.clone(), result));
             }
         }
@@ -133,6 +145,23 @@ impl Agent {
     /// but the failure still surfaces to the model as a normal tool result,
     /// never silently dropped.
     fn run_native_tool_call(&mut self, call: &ToolCall) -> Result<String> {
+        if self.bytes_read >= SESSION_NATIVE_TOOL_READ_BUDGET_BYTES {
+            let message = format!(
+                "error: session tool read budget exhausted after {} bytes; narrow the query or reduce tool result size.",
+                self.bytes_read,
+            );
+            let args_for_history = call.arguments.clone().unwrap_or_default();
+            self.record(HistoryItem {
+                role: "tool".to_string(),
+                name: Some(call.name.clone()),
+                args: args_for_history.clone(),
+                content: message.clone(),
+                created_at: now(),
+            })?;
+            self.note_tool(&call.name, &args_for_history, &message);
+            return Ok(message);
+        }
+
         let result = match &call.arguments {
             Some(args) => self.run_tool(&call.name, args),
             None => {
@@ -146,6 +175,10 @@ impl Agent {
                 message
             }
         };
+
+        let result_bytes = result.as_bytes().len();
+        self.bytes_read = self.bytes_read.saturating_add(result_bytes);
+
         let args_for_history = call.arguments.clone().unwrap_or_default();
         self.record(HistoryItem {
             role: "tool".to_string(),

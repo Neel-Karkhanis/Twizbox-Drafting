@@ -90,6 +90,10 @@ pub struct Agent {
     /// `tools::charge_read_budget` for why this is session-wide rather than
     /// per-call or per-turn. `Cell` because those methods take `&self`.
     read_budget: Cell<usize>,
+    /// Bytes produced by native tool results in this session.
+    /// This is bounded separately from the file read budget to prevent a
+    /// runaway chain of large tool outputs from exhausting process memory.
+    bytes_read: usize,
 }
 
 pub struct AgentConfig {
@@ -152,6 +156,7 @@ impl Agent {
             session_path: std::path::PathBuf::new(),
             mutated_paths: Vec::new(),
             read_budget: Cell::new(tools::SESSION_READ_BUDGET_BYTES),
+            bytes_read: 0,
         };
         agent.prefix = agent.build_prefix();
         agent.session_path = agent.session_store.save(&agent.session)?;
