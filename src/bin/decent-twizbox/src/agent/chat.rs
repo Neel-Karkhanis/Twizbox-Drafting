@@ -33,8 +33,6 @@ use crate::helpers::{clip, now};
 use crate::model::{ChatMessage, ChatReply, ToolCall, ToolSpec};
 use crate::session::HistoryItem;
 
-const SESSION_NATIVE_TOOL_READ_BUDGET_BYTES: usize = 256 * 1024 * 1024;
-
 impl Agent {
     pub(super) fn ask_native(&mut self, _user_message: &str) -> Result<String> {
         let tool_specs = self.tool_specs();
@@ -144,24 +142,16 @@ impl Agent {
     /// routed through `run_tool` -- there's no valid args map to hand it,
     /// but the failure still surfaces to the model as a normal tool result,
     /// never silently dropped.
+    ///
+    /// No separate result-size budget here: the shared examined-bytes
+    /// budget (`Agent::examined_budget`, charged inside `tools::tool_search`
+    /// / `tool_list_files` / `tool_read_file` / `tool_patch_file` as they
+    /// walk) already applies uniformly to every tool call `run_tool`
+    /// dispatches, native or legacy. A budget keyed on returned-result
+    /// bytes doesn't catch the actual failure mode: a filename-only search
+    /// over a huge tree returns a tiny result but still has to walk
+    /// everything to produce it.
     fn run_native_tool_call(&mut self, call: &ToolCall) -> Result<String> {
-        if self.bytes_read >= SESSION_NATIVE_TOOL_READ_BUDGET_BYTES {
-            let message = format!(
-                "error: session tool read budget exhausted after {} bytes; narrow the query or reduce tool result size.",
-                self.bytes_read,
-            );
-            let args_for_history = call.arguments.clone().unwrap_or_default();
-            self.record(HistoryItem {
-                role: "tool".to_string(),
-                name: Some(call.name.clone()),
-                args: args_for_history.clone(),
-                content: message.clone(),
-                created_at: now(),
-            })?;
-            self.note_tool(&call.name, &args_for_history, &message);
-            return Ok(message);
-        }
-
         let result = match &call.arguments {
             Some(args) => self.run_tool(&call.name, args),
             None => {
@@ -175,9 +165,6 @@ impl Agent {
                 message
             }
         };
-
-        let result_bytes = result.as_bytes().len();
-        self.bytes_read = self.bytes_read.saturating_add(result_bytes);
 
         let args_for_history = call.arguments.clone().unwrap_or_default();
         self.record(HistoryItem {

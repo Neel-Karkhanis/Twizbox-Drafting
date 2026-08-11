@@ -27,25 +27,57 @@ const IGNORED_PATH_NAMES: &[&str] = &[
     ".ruff_cache",
     ".venv",
     "venv",
+    // /pkg, /sysroot, and /initrd hold the entire Twizzler userspace image
+    // under QEMU -- a recursive walk that descends into any of these can
+    // touch gigabytes of on-disk data (see SESSION_EXAMINED_BUDGET_BYTES
+    // below) while returning a handful of matches. Pruned from every walk
+    // via has_ignored_component/filter_entry, not just filtered out of
+    // results after the fact, so we never pay the enumeration cost either.
+    "pkg",
+    "sysroot",
+    "initrd",
 ];
 
-/// Per-call cap on how many bytes of any single file `read_file`,
-/// `patch_file`, or `search` (content mode) will pull into memory. Well
+/// Per-call cap on how many bytes of any single file `read_file` or
+/// `patch_file` will pull into memory (and, in `search` content mode, how
+/// much of a matched file is actually buffered for line scanning). Well
 /// above any real source file; only bites on the pathological case (a huge
-/// log, a binary mistaken for text) that used to be read in full.
-const MAX_FILE_READ_BYTES: usize = 2 * 1024 * 1024;
+/// log, a binary mistaken for text) that used to be read in full. Distinct
+/// from `SESSION_EXAMINED_BUDGET_BYTES`: this bounds one in-process
+/// allocation, that bounds cumulative disk bytes touched all session.
+const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Total bytes every file-content-reading tool call may consume across the
-/// whole life of one `Agent` (see `Agent::read_budget` / `charge_read_budget`
-/// in the impl below) -- not per call, not per turn. Sized well under the
-/// ~12GB QEMU guest this runs in, since the pager there doesn't appear to
-/// reclaim page cache and this process may run for a long time.
-pub(super) const SESSION_READ_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Session-wide cap on cumulative bytes "examined" while walking the
+/// filesystem: every directory entry enumerated (a fixed per-entry cost,
+/// `DIR_ENTRY_EXAMINED_COST`) and every file encountered (its on-disk size,
+/// via `metadata().len()`) -- whether or not that file's content ends up in
+/// a tool result. This is the actual failure mode: a `search` can walk
+/// gigabytes of `/pkg` and return 200 bytes of matches, and on this
+/// environment's pager (QEMU guest, ~11.5GB, page cache never reclaimed)
+/// the walk itself is what stays resident, not the returned bytes. So this
+/// is charged as the walk proceeds (`charge_examined`, checked inside the
+/// loop every iteration), not once before or after the call. Set well under
+/// total guest memory to leave real headroom for everything else running.
+pub(super) const SESSION_EXAMINED_BUDGET_BYTES: u64 = 300 * 1024 * 1024;
+
+/// Cap on examined bytes within a single tool call, independent of
+/// `SESSION_EXAMINED_BUDGET_BYTES` -- so one runaway `search` or
+/// `list_files` call can't spend the entire session budget by itself,
+/// leaving nothing for the rest of the conversation.
+const PER_CALL_EXAMINED_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Fixed cost charged against the examined-bytes budget for enumerating one
+/// directory (as opposed to a file, which is charged its actual on-disk
+/// size). Directories don't have a meaningful "size on disk" the way files
+/// do, but listing one is not free either, so it still counts.
+const DIR_ENTRY_EXAMINED_COST: u64 = 4096;
 
 /// Cap on raw directory entries `list_files` will enumerate before sorting,
 /// independent of the 200-entry cap on what's actually shown -- protects
 /// against a directory with an enormous number of entries, not just a
-/// large-but-reasonable one.
+/// large-but-reasonable one. Kept alongside the byte budget above: this
+/// bounds entry *count* (and thus loop iterations / sort cost), the byte
+/// budget bounds cumulative disk bytes touched.
 const MAX_LIST_SCAN: usize = 5000;
 
 #[derive(Debug, Clone)]
@@ -320,21 +352,43 @@ impl Agent {
         if !path.is_dir() {
             bail!("path is not a directory");
         }
-        // `read_dir` is bounded to `MAX_LIST_SCAN` raw entries *before*
-        // sorting/filtering -- a directory with millions of entries (a
-        // stray `node_modules`, a build output dir) must not force us to
-        // materialize all of them just to show the first 200.
+        // Bounded on both entry count (`MAX_LIST_SCAN`, *before*
+        // sorting/filtering -- a directory with millions of entries must
+        // not force us to materialize all of them just to show 200) and
+        // the shared examined-bytes budget, charged per entry as the scan
+        // proceeds and checked every iteration, not once up front.
         let mut entries = Vec::new();
         let mut scanned = 0usize;
-        let mut scan_truncated = false;
+        let mut call_examined = 0u64;
+        let mut truncated_reason = None;
         for entry in std::fs::read_dir(&path)? {
             let Ok(entry) = entry else { continue };
             scanned += 1;
             if scanned > MAX_LIST_SCAN {
-                scan_truncated = true;
+                truncated_reason = Some("raw entry cap");
                 break;
             }
             let entry_path = entry.path();
+            let cost = entry
+                .file_type()
+                .map(|file_type| {
+                    if file_type.is_dir() {
+                        DIR_ENTRY_EXAMINED_COST
+                    } else {
+                        entry.metadata().map(|meta| meta.len()).unwrap_or(0)
+                    }
+                })
+                .unwrap_or(DIR_ENTRY_EXAMINED_COST);
+            if cost > PER_CALL_EXAMINED_BUDGET_BYTES.saturating_sub(call_examined) {
+                truncated_reason = Some("per-call examined-bytes cap reached");
+                break;
+            }
+            let granted = self.charge_examined(cost);
+            call_examined += granted;
+            if granted < cost {
+                truncated_reason = Some("session read budget exhausted");
+                break;
+            }
             let ignored = entry_path
                 .file_name()
                 .map(|name| IGNORED_PATH_NAMES.contains(&name.to_string_lossy().as_ref()))
@@ -368,9 +422,10 @@ impl Agent {
         if total > 200 {
             out.push_str(&format!("\n...[truncated: showing 200 of {total} entries]"));
         }
-        if scan_truncated {
+        if let Some(reason) = truncated_reason {
             out.push_str(&format!(
-                "\n...[directory scan stopped after {MAX_LIST_SCAN} raw entries; this directory is very large, narrow the path]"
+                "\n...[directory scan stopped early ({reason}) after {scanned} entries; this \
+                 directory is very large, narrow the path]"
             ));
         }
         Ok(out)
@@ -386,20 +441,20 @@ impl Agent {
         if start < 1 || end < start {
             bail!("invalid line range");
         }
-        let file_len = path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+        let file_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
         let cap = file_len.min(MAX_FILE_READ_BYTES);
-        let allowed = self.charge_read_budget(cap);
+        let allowed = self.charge_examined(cap);
         if allowed == 0 && file_len > 0 {
             bail!(
                 "session read budget exhausted ({} bytes total); no bytes left to read {} this \
-                 session -- start a new session or read fewer/smaller files",
-                SESSION_READ_BUDGET_BYTES,
+                 session -- narrow future queries, this session has already touched too much disk",
+                SESSION_EXAMINED_BUDGET_BYTES,
                 path.strip_prefix(&self.root).unwrap_or(&path).display()
             );
         }
         let mut buf = Vec::new();
         if let Ok(file) = std::fs::File::open(&path) {
-            let mut capped = std::io::Read::take(file, allowed as u64);
+            let mut capped = std::io::Read::take(file, allowed);
             std::io::Read::read_to_end(&mut capped, &mut buf)?;
         }
         let text = String::from_utf8_lossy(&buf).to_string();
@@ -425,12 +480,22 @@ impl Agent {
     }
 
     /// Bounded on every axis the VM-hang report called out: an explicit
-    /// non-root directory (checked in `validate_tool`), `max_depth`,
-    /// `max_results`, a wall-clock `timeout`, and (in content mode) the
-    /// shared session read budget charged per file via
-    /// `charge_read_budget`. Filename matching is the default; content
-    /// matching is opt-in via `mode="content"` and is the only mode that
-    /// reads file bytes at all. Never shells out (no `rg` subprocess to
+    /// non-root, non-excluded directory (checked in `validate_tool` and
+    /// again here), `max_depth`, `max_results`, a wall-clock `timeout`, and
+    /// -- the fix for the actual hang -- the shared examined-bytes budget,
+    /// charged for *every directory entry the walk enumerates*, not just
+    /// file bytes that end up in a result. A filename-only search over a
+    /// huge tree never reads a single file's content, but it still stats
+    /// every entry; on this environment that stat traffic is what
+    /// exhausts memory, so it's charged the same as a content read (each
+    /// file's on-disk size via `metadata().len()`, each directory a fixed
+    /// `DIR_ENTRY_EXAMINED_COST`). Checked and charged inside the loop on
+    /// every iteration -- not once before the call -- so the walk aborts
+    /// the instant the budget (session-wide or per-call) runs out, instead
+    /// of after the fact. `/pkg`, `/sysroot`, `/initrd` are pruned via
+    /// `filter_entry` so the walk never descends into them at all (see
+    /// `IGNORED_PATH_NAMES`), rather than paying to enumerate and then
+    /// discard their contents. Never shells out (no `rg` subprocess to
     /// bound separately) -- everything here is one `WalkDir` traversal we
     /// fully control.
     fn tool_search(&self, args: &Map<String, Value>) -> Result<String> {
@@ -450,6 +515,14 @@ impl Agent {
         if path == root {
             bail!("search root must be a subdirectory of the workspace, not the workspace root itself");
         }
+        if has_ignored_component(&path, &root) {
+            bail!(
+                "path is excluded from search (matches one of: {}) -- these hold the entire \
+                 Twizzler userspace image and are not searchable; pick a narrower, real project \
+                 directory",
+                IGNORED_PATH_NAMES.join(", ")
+            );
+        }
         let content_mode = matches!(Self::str_arg(args, "mode").unwrap_or("filename"), "content");
         let max_depth = Self::int_arg(args, "max_depth", 6)?.clamp(1, 12) as usize;
         let max_results = Self::int_arg(args, "max_results", 100)?.clamp(1, 500) as usize;
@@ -459,11 +532,13 @@ impl Agent {
 
         let mut matches = Vec::new();
         let mut files_scanned = 0usize;
+        let mut call_examined = 0u64;
         let mut truncated_reason = None;
 
         'walk: for entry in WalkDir::new(&path)
             .max_depth(max_depth)
             .into_iter()
+            .filter_entry(|entry| !has_ignored_component(entry.path(), &self.root))
             .filter_map(Result::ok)
         {
             if Instant::now() >= deadline {
@@ -471,7 +546,30 @@ impl Agent {
                 break;
             }
             let entry_path = entry.path();
-            if !entry.file_type().is_file() || has_ignored_component(entry_path, &self.root) {
+            let is_dir = entry.file_type().is_dir();
+            let cost = if is_dir {
+                DIR_ENTRY_EXAMINED_COST
+            } else {
+                entry_path.metadata().map(|meta| meta.len()).unwrap_or(0)
+            };
+
+            // Charged for *every* entry the walk touches -- files and
+            // directories alike, matched or not -- before doing anything
+            // else with it. This is the actual fix: enumerating a huge
+            // tree in filename mode never reads file content, but it still
+            // has to be charged, or the budget never trips.
+            if cost > PER_CALL_EXAMINED_BUDGET_BYTES.saturating_sub(call_examined) {
+                truncated_reason = Some("per-call examined-bytes cap reached");
+                break 'walk;
+            }
+            let granted = self.charge_examined(cost);
+            call_examined += granted;
+            if granted < cost {
+                truncated_reason = Some("session read budget exhausted");
+                break 'walk;
+            }
+
+            if is_dir {
                 continue;
             }
             files_scanned += 1;
@@ -488,17 +586,16 @@ impl Agent {
                 continue;
             }
 
-            let file_len = entry_path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
-            let allowed = self.charge_read_budget(file_len.min(MAX_FILE_READ_BYTES));
-            if allowed == 0 {
-                truncated_reason = Some("session read budget exhausted");
-                break 'walk;
-            }
+            // Already charged the file's full on-disk size above; the
+            // buffer we actually allocate is separately capped so one huge
+            // matched file can't blow up this process's own memory even
+            // when the session budget would technically allow it.
+            let read_cap = cost.min(MAX_FILE_READ_BYTES);
             let Ok(file) = std::fs::File::open(entry_path) else {
                 continue;
             };
             let mut buf = Vec::new();
-            let mut capped = std::io::Read::take(file, allowed as u64);
+            let mut capped = std::io::Read::take(file, read_cap);
             if std::io::Read::read_to_end(&mut capped, &mut buf).is_err() {
                 continue;
             }
@@ -524,10 +621,19 @@ impl Agent {
             matches.join("\n")
         };
         if let Some(reason) = truncated_reason {
+            let used = SESSION_EXAMINED_BUDGET_BYTES - self.examined_remaining();
             out.push_str(&format!(
-                "\n...[search truncated: stopped early ({reason}) after scanning {files_scanned} \
-                 files; narrow path/pattern or raise limits for more]"
+                "\n...[search stopped early ({reason}) after scanning {files_scanned} files, \
+                 {call_examined} bytes examined this call, {used}/{SESSION_EXAMINED_BUDGET_BYTES} \
+                 bytes examined this session; narrow path/pattern, lower max_depth, or raise limits]"
             ));
+            if reason == "session read budget exhausted" {
+                out.push_str(
+                    "\nThe session-wide read budget is exhausted for the rest of this session -- \
+                     you must narrow future queries (specific, small subdirectories only) rather \
+                     than retrying broad ones.",
+                );
+            }
         }
         Ok(out)
     }
@@ -540,23 +646,31 @@ impl Agent {
         ))
     }
 
-    /// Reserves up to `want` bytes from the session-wide read budget shared
-    /// by every tool that reads file contents (`read_file`, `patch_file`,
-    /// `search` in content mode). Returns the number of bytes actually
+    /// Reserves up to `want` bytes from the session-wide examined-bytes
+    /// budget shared by every traversal/read path (`list_files`, `search`,
+    /// `read_file`, `patch_file`). Returns the number of bytes actually
     /// reserved -- less than `want` (possibly 0) once the budget starts
-    /// running out, telling the caller to stop reading rather than
+    /// running out, telling the caller to stop rather than keep walking or
     /// allocate more. `Cell`, not a counter passed around, because most
     /// `tool_*` methods take `&self`, and this is the one piece of state
     /// they all need to share without becoming `&mut self`. Session-wide
     /// (not reset per turn or per `ask()` call) because the failure mode
-    /// this exists to prevent -- exhausting the ~12GB QEMU guest's memory
+    /// this exists to prevent -- exhausting the ~11.5GB QEMU guest's memory
     /// through a pager that doesn't reclaim page cache -- accumulates over
-    /// the life of the whole run, not any single request.
-    fn charge_read_budget(&self, want: usize) -> usize {
-        let remaining = self.read_budget.get();
+    /// the life of the whole run, not any single request. Charged for
+    /// bytes *examined* (every directory entry enumerated, every file's
+    /// on-disk size) as the walk proceeds, not bytes returned in the tool
+    /// result -- a filename-only search over a huge tree never returns
+    /// more than a few matches, but it still has to stat every entry.
+    fn charge_examined(&self, want: u64) -> u64 {
+        let remaining = self.examined_budget.get();
         let take = want.min(remaining);
-        self.read_budget.set(remaining - take);
+        self.examined_budget.set(remaining - take);
         take
+    }
+
+    fn examined_remaining(&self) -> u64 {
+        self.examined_budget.get()
     }
 
     fn tool_run_shell(&self, args: &Map<String, Value>) -> Result<String> {
@@ -638,7 +752,7 @@ impl Agent {
         // real, complete file, and patching a truncated in-memory copy
         // back to disk would silently destroy everything past the cut.
         // So an oversized file is a hard refusal, not a truncation.
-        let file_len = path.metadata().map(|meta| meta.len() as usize).unwrap_or(0);
+        let file_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
         if file_len > MAX_FILE_READ_BYTES {
             bail!(
                 "file is too large to patch safely ({file_len} bytes, limit \
@@ -646,10 +760,10 @@ impl Agent {
                  an exact, unique match before writing it back"
             );
         }
-        if self.charge_read_budget(file_len) < file_len {
+        if self.charge_examined(file_len) < file_len {
             bail!(
-                "session read budget exhausted ({SESSION_READ_BUDGET_BYTES} bytes total); cannot \
-                 safely patch {} this session",
+                "session read budget exhausted ({SESSION_EXAMINED_BUDGET_BYTES} bytes total); \
+                 cannot safely patch {} this session",
                 path.strip_prefix(&self.root).unwrap_or(&path).display()
             );
         }

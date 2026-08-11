@@ -84,16 +84,16 @@ pub struct Agent {
     /// used to catch the model claiming a file change it never actually
     /// made -- see the harness notice appended in `ask()`.
     mutated_paths: Vec<String>,
-    /// Remaining bytes of file content this `Agent` may still read across
-    /// `read_file`, `patch_file`, and `search` (content mode), combined.
-    /// Set once at construction, never reset -- see
-    /// `tools::charge_read_budget` for why this is session-wide rather than
-    /// per-call or per-turn. `Cell` because those methods take `&self`.
-    read_budget: Cell<usize>,
-    /// Bytes produced by native tool results in this session.
-    /// This is bounded separately from the file read budget to prevent a
-    /// runaway chain of large tool outputs from exhausting process memory.
-    bytes_read: usize,
+    /// Remaining bytes of the session-wide examined-bytes budget: every
+    /// directory entry enumerated and every file's on-disk size touched by
+    /// `list_files`, `search`, `read_file`, or `patch_file`, combined,
+    /// charged as the walk/read proceeds -- not bytes returned in a tool
+    /// result (a filename-only `search` over a huge tree can touch
+    /// gigabytes while returning a handful of matches; that walk cost, not
+    /// the result size, is what stays resident on this pager). Set once at
+    /// construction, never reset -- see `tools::charge_examined`. `Cell`
+    /// because those methods take `&self`.
+    examined_budget: Cell<u64>,
 }
 
 pub struct AgentConfig {
@@ -155,8 +155,7 @@ impl Agent {
             prefix: String::new(),
             session_path: std::path::PathBuf::new(),
             mutated_paths: Vec::new(),
-            read_budget: Cell::new(tools::SESSION_READ_BUDGET_BYTES),
-            bytes_read: 0,
+            examined_budget: Cell::new(tools::SESSION_EXAMINED_BUDGET_BYTES),
         };
         agent.prefix = agent.build_prefix();
         agent.session_path = agent.session_store.save(&agent.session)?;
@@ -393,7 +392,15 @@ impl Agent {
         }
         eprintln!("[tool] -> {name} {}", Self::tool_activity_target(args));
         let result = self.dispatch_tool(name, args);
-        eprintln!("[tool] <- {name} {}", if result.is_ok() { "ok" } else { "error" });
+        // Running examined-bytes total on every call (not just search/list)
+        // so the budget's progress toward SESSION_EXAMINED_BUDGET_BYTES is
+        // visible before it trips, not only once it already has.
+        let examined_used = tools::SESSION_EXAMINED_BUDGET_BYTES - self.examined_budget.get();
+        eprintln!(
+            "[tool] <- {name} {} (examined: {examined_used}/{} bytes)",
+            if result.is_ok() { "ok" } else { "error" },
+            tools::SESSION_EXAMINED_BUDGET_BYTES,
+        );
         match result {
             Ok(output) => {
                 if matches!(name, "write_file" | "patch_file")
@@ -614,7 +621,7 @@ mod smoke_tests {
     }
 
     #[test]
-    fn exhausted_read_budget_blocks_further_reads() {
+    fn exhausted_examined_budget_blocks_further_reads() {
         let dir = tempdir("budget");
         std::fs::write(dir.join("a.txt"), "hello world").unwrap();
 
@@ -625,9 +632,9 @@ mod smoke_tests {
                 "<final>done</final>".to_string(),
             ],
         );
-        // Simulate a session that has already spent almost its whole
-        // budget on earlier turns, rather than actually reading 32MB here.
-        agent.read_budget.set(0);
+        // Simulate a session that has already spent its whole budget on
+        // earlier turns, rather than actually walking hundreds of MB here.
+        agent.examined_budget.set(0);
         let _ = agent.ask("read a.txt").unwrap();
         let blocked = agent
             .session
@@ -635,6 +642,91 @@ mod smoke_tests {
             .iter()
             .any(|item| item.content.contains("session read budget exhausted"));
         assert!(blocked, "expected read_file to refuse once the shared budget hit 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reproduces the actual reported bug: a filename-mode search never
+    /// reads file *content*, so a budget keyed on bytes returned in tool
+    /// results never trips even while the walk touches a huge tree. With a
+    /// tiny session budget and files whose on-disk *size* alone exceeds it,
+    /// the walk must abort mid-traversal purely from enumerating entries.
+    #[test]
+    fn filename_search_trips_budget_from_traversal_not_results() {
+        let dir = tempdir("traversal-budget");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        // Three ~400KB files: no content is ever read in filename mode, but
+        // each entry's on-disk size is still charged as it's enumerated.
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            std::fs::write(dir.join("src").join(name), vec![0u8; 400_000]).unwrap();
+        }
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"nonexistent_pattern","path":"src","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        // Small enough that the very first or second file trips it, large
+        // enough to prove it's not just the (empty) match text that's
+        // being measured.
+        agent.examined_budget.set(500_000);
+        let _ = agent.ask("find nonexistent_pattern in src").unwrap();
+        let tripped = agent.session.history.iter().any(|item| {
+            item.content.contains("session read budget exhausted")
+                || item.content.contains("bytes examined this session")
+        });
+        assert!(
+            tripped,
+            "expected a filename-only search with no matches to still trip the examined budget \
+             via traversal cost alone"
+        );
+    }
+
+    #[test]
+    fn pkg_sysroot_initrd_are_excluded_from_search() {
+        let dir = tempdir("excluded-roots");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::write(dir.join("pkg/needle.py"), "print('hi')").unwrap();
+        std::fs::create_dir_all(dir.join("src/pkg")).unwrap();
+        std::fs::write(dir.join("src/pkg/needle.py"), "print('hi')").unwrap();
+
+        // Direct root request into an excluded directory is rejected.
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"pkg","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent.ask("find needle").unwrap();
+        let rejected = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("excluded from search"));
+        assert!(rejected, "expected path=\"pkg\" to be rejected outright");
+
+        // A nested `pkg` directory reached while walking a normal
+        // subdirectory is pruned, not just filtered out of the results
+        // after being enumerated.
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"src","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("find needle under src").unwrap();
+        let found_nested = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("needle.py"));
+        assert!(!found_nested, "expected src/pkg/ to be pruned, not just filtered from results");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
