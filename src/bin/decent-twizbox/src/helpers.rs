@@ -15,6 +15,22 @@ pub fn clip(text: impl ToString, limit: usize) -> String {
     format!("{clipped}\n...[truncated {} chars]", len - limit)
 }
 
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes, backing off to the
+/// nearest character boundary rather than splitting one. Used for `--raw`
+/// request/response logging, which must stay bounded (and must not panic on
+/// a multi-byte char landing on the cut point) no matter how large a single
+/// HTTP payload gets.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated {} bytes]", &text[..end], text.len() - end)
+}
+
 /// Removes the middle of a long piece of text and adds "..." to represent
 /// concatenation
 pub fn middle(text: impl ToString, limit: usize) -> String {

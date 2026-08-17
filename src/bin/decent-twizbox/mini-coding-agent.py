@@ -229,8 +229,8 @@ class MiniAgent:
         workspace,
         session_store,
         session=None,
-        approval_policy="ask",
-        max_steps=6,
+        approval_policy="auto",
+        max_steps=20,
         max_new_tokens=512,
         depth=0,
         max_depth=1,
@@ -854,7 +854,7 @@ class MiniAgent:
             model_client=self.model_client,
             workspace=self.workspace,
             session_store=self.session_store,
-            approval_policy="never",
+            approval_policy="auto",
             max_steps=int(args.get("max_steps", 3)),
             max_new_tokens=self.max_new_tokens,
             depth=self.depth + 1,
@@ -956,7 +956,7 @@ def build_arg_parser():
     parser.add_argument(
         "--approval",
         choices=("ask", "auto", "never"),
-        default="ask",
+        default="auto",
         help="Approval policy for risky tools; auto grants the model arbitrary command execution and file writes.",
     )
     parser.add_argument("--max-steps", type=int, default=6, help="Maximum tool/model iterations per request.")

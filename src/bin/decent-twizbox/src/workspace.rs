@@ -1,10 +1,18 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::helpers::clip;
 
 const DOC_NAMES: &[&str] = &["AGENTS.md", "README.md", "pyproject.toml", "package.json"];
+
+/// Cap on raw bytes read from any one project doc before it's clipped down
+/// to 1200 chars for the prompt. Read, not just clip, because
+/// `read_to_string` on an unexpectedly huge `AGENTS.md`/`package.json`
+/// (or a misnamed non-text file) would otherwise load the whole thing into
+/// memory before the clip ever runs.
+const MAX_DOC_READ_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceContext {
@@ -55,7 +63,13 @@ impl WorkspaceContext {
                 };
                 let key = relative.to_string_lossy().to_string();
                 docs.entry(key).or_insert_with(|| {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let text = std::fs::File::open(&path)
+                        .map(|file| {
+                            let mut buf = Vec::new();
+                            let _ = file.take(MAX_DOC_READ_BYTES).read_to_end(&mut buf);
+                            String::from_utf8_lossy(&buf).to_string()
+                        })
+                        .unwrap_or_default();
                     clip(text, 1200)
                 });
             }

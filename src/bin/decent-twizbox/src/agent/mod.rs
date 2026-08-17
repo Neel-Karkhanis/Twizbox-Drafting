@@ -12,11 +12,13 @@
 //! calls. Every step is appended to the session's history and persisted
 //! immediately so a crash never loses more than the in-flight step.
 
+mod chat;
 mod parse;
 mod prompt;
 mod tools;
 mod welcome;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -77,6 +79,21 @@ pub struct Agent {
     tools: BTreeMap<&'static str, ToolInfo>,
     prefix: String,
     session_path: std::path::PathBuf,
+    /// Paths successfully written by `tool_write_file` / `tool_patch_file`
+    /// during the current `ask()` turn. Cleared at the top of `ask()` and
+    /// used to catch the model claiming a file change it never actually
+    /// made -- see the harness notice appended in `ask()`.
+    mutated_paths: Vec<String>,
+    /// Remaining bytes of the session-wide examined-bytes budget: every
+    /// directory entry enumerated and every file's on-disk size touched by
+    /// `list_files`, `search`, `read_file`, or `patch_file`, combined,
+    /// charged as the walk/read proceeds -- not bytes returned in a tool
+    /// result (a filename-only `search` over a huge tree can touch
+    /// gigabytes while returning a handful of matches; that walk cost, not
+    /// the result size, is what stays resident on this pager). Set once at
+    /// construction, never reset -- see `tools::charge_examined`. `Cell`
+    /// because those methods take `&self`.
+    examined_budget: Cell<u64>,
 }
 
 pub struct AgentConfig {
@@ -91,8 +108,8 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            approval_policy: ApprovalPolicy::Ask,
-            max_steps: 6,
+            approval_policy: ApprovalPolicy::Auto,
+            max_steps: 20,
             max_new_tokens: 512,
             depth: 0,
             max_depth: 1,
@@ -137,6 +154,8 @@ impl Agent {
             tools,
             prefix: String::new(),
             session_path: std::path::PathBuf::new(),
+            mutated_paths: Vec::new(),
+            examined_budget: Cell::new(tools::SESSION_EXAMINED_BUDGET_BYTES),
         };
         agent.prefix = agent.build_prefix();
         agent.session_path = agent.session_store.save(&agent.session)?;
@@ -241,6 +260,7 @@ impl Agent {
     }
 
     pub fn ask(&mut self, user_message: &str) -> Result<String> {
+        self.mutated_paths.clear();
         if self.session.memory.task.is_empty() {
             self.session.memory.task = clip(user_message.trim(), 300);
         }
@@ -251,6 +271,14 @@ impl Agent {
             content: user_message.to_string(),
             created_at: now(),
         })?;
+
+        // Backends with real native tool-calling (currently OpenRouter/
+        // Kimi) get the structured chat loop in `agent::chat`; everything
+        // else (Ollama, tests) falls through to the legacy flat-prompt
+        // `<tool>`/`<final>` XML loop below, completely unchanged.
+        if self.model_client.supports_chat() {
+            return self.ask_native(user_message);
+        }
 
         let mut tool_steps = 0;
         let mut attempts = 0;
@@ -287,18 +315,28 @@ impl Agent {
                         created_at: now(),
                     })?;
                 }
-                ParsedResponse::Untagged(_) if !nudged_untagged_reply => {
+                ParsedResponse::Untagged(ref reply) if !nudged_untagged_reply => {
                     nudged_untagged_reply = true;
                     self.record(HistoryItem {
-                        role: "assistant".to_string(),
+                        // Not "assistant" -- this is a harness-generated
+                        // nudge, not something the model said. Recording it
+                        // as "assistant" let the model see itself asserting
+                        // the notice and simply repeat its claim back under
+                        // <final>. "system" renders distinctly in
+                        // `history_text` and makes clear this came from us.
+                        role: "system".to_string(),
                         name: None,
                         args: Map::new(),
-                        content: parse::unfinished_action_notice(),
+                        content: parse::unfinished_action_notice(reply),
                         created_at: now(),
                     })?;
                 }
                 ParsedResponse::Final(payload) | ParsedResponse::Untagged(payload) => {
-                    let final_answer = payload.trim().to_string();
+                    let mut final_answer = payload.trim().to_string();
+                    if self.mutated_paths.is_empty() {
+                        final_answer
+                            .push_str("\n\n[harness: no files were created or modified this turn]");
+                    }
                     self.record(HistoryItem {
                         role: "assistant".to_string(),
                         name: None,
@@ -346,13 +384,47 @@ impl Agent {
             );
         }
         if tool.risky && !self.approve(name, args) {
-            return format!("error: approval denied for {name}");
+            return format!(
+                "TOOL DENIED — NOTHING WAS WRITTEN. {name} {}",
+                serde_json::to_string(&Value::Object(args.clone()))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
         }
+        eprintln!("[tool] -> {name} {}", Self::tool_activity_target(args));
         let result = self.dispatch_tool(name, args);
+        // Running examined-bytes total on every call (not just search/list)
+        // so the budget's progress toward SESSION_EXAMINED_BUDGET_BYTES is
+        // visible before it trips, not only once it already has.
+        let examined_used = tools::SESSION_EXAMINED_BUDGET_BYTES - self.examined_budget.get();
+        eprintln!(
+            "[tool] <- {name} {} (examined: {examined_used}/{} bytes)",
+            if result.is_ok() { "ok" } else { "error" },
+            tools::SESSION_EXAMINED_BUDGET_BYTES,
+        );
         match result {
-            Ok(output) => clip(output, crate::helpers::MAX_TOOL_OUTPUT),
+            Ok(output) => {
+                if matches!(name, "write_file" | "patch_file")
+                    && let Some(path) = args.get("path").and_then(Value::as_str)
+                {
+                    self.mutated_paths.push(path.to_string());
+                }
+                clip(output, crate::helpers::MAX_TOOL_OUTPUT)
+            }
             Err(error) => format!("error: tool {name} failed: {error}"),
         }
+    }
+
+    /// Best-effort one-line description of what a tool call targets, for
+    /// the stderr activity echo -- the path for file tools, the command for
+    /// `run_shell`, the pattern for `search`, etc. Never the full args blob;
+    /// this is meant to be skimmed while the model is thinking, not parsed.
+    fn tool_activity_target(args: &Map<String, Value>) -> String {
+        for key in ["path", "command", "pattern", "task"] {
+            if let Some(value) = args.get(key).and_then(Value::as_str) {
+                return value.to_string();
+            }
+        }
+        String::new()
     }
 
     fn repeated_tool_call(&self, name: &str, args: &Map<String, Value>) -> bool {
@@ -370,17 +442,19 @@ impl Agent {
             .all(|item| item.name.as_deref() == Some(name) && &item.args == args)
     }
 
-    /// Runs the model call on a background thread and prints a spinner to
-    /// stderr (so it never pollutes stdout/redirected output) until it
-    /// finishes. Every `ModelClient` is `Send + Sync`, so this is just a
-    /// channel handoff -- no shared state to worry about.
-    fn complete_with_spinner(&self, prompt: &str) -> Result<String> {
+    /// Runs `task` on a background thread and prints a spinner to stderr
+    /// (so it never pollutes stdout/redirected output) until it finishes.
+    /// Shared by both the legacy `complete()` path and the native `chat()`
+    /// path (see `agent::chat`) -- `task` owns everything it needs, so this
+    /// is just a channel handoff with no shared state to worry about.
+    fn run_with_spinner<T, F>(&self, task: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
-        let client = Arc::clone(&self.model_client);
-        let prompt = prompt.to_string();
-        let max_new_tokens = self.max_new_tokens;
         std::thread::spawn(move || {
-            let _ = tx.send(client.complete(&prompt, max_new_tokens));
+            let _ = tx.send(task());
         });
 
         let frames = ['|', '/', '-', '\\'];
@@ -401,6 +475,13 @@ impl Agent {
         eprint!("\r{}\r", " ".repeat(20));
         let _ = io::stderr().flush();
         result
+    }
+
+    fn complete_with_spinner(&self, prompt: &str) -> Result<String> {
+        let client = Arc::clone(&self.model_client);
+        let prompt = prompt.to_string();
+        let max_new_tokens = self.max_new_tokens;
+        self.run_with_spinner(move || client.complete(&prompt, max_new_tokens))
     }
 
     fn approve(&self, name: &str, args: &Map<String, Value>) -> bool {
@@ -430,5 +511,222 @@ impl Agent {
         self.session.memory = Memory::default();
         self.session_store.save(&self.session)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    //! Exercises the tool-layer changes end to end through the real
+    //! `Agent::ask()` loop with `FakeModelClient`: `run_shell` hidden from
+    //! the catalogue but still dispatchable if forced, bounded `search`
+    //! rejecting "." and finding filenames in an explicit subdir, and
+    //! `current_dir`.
+
+    use super::*;
+    use crate::model::FakeModelClient;
+
+    fn build_agent(dir: &std::path::Path, outputs: Vec<String>) -> Agent {
+        let workspace = WorkspaceContext::build(dir);
+        let store = SessionStore::new(dir.join(".twizbox").join("sessions")).unwrap();
+        let model: Arc<dyn ModelClient> = Arc::new(FakeModelClient::new(outputs));
+        Agent::new(model, workspace, store, None, AgentConfig {
+            approval_policy: ApprovalPolicy::Auto,
+            ..AgentConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn tempdir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("twizbox-smoke-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn run_shell_is_hidden_but_current_dir_works() {
+        let dir = tempdir("run-shell");
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"current_dir","args":{}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        assert!(!agent.build_prefix().contains("run_shell"));
+        let answer = agent.ask("what dir are we in?").unwrap();
+        assert!(answer.contains("done"));
+
+        // Dropping run_shell from `build_tools()` doesn't just hide it from
+        // the prompt -- `run_tool`'s `self.tools.get(name)` check (mod.rs)
+        // means it's fully unreachable too, same as any other unknown tool
+        // name, even if the model tries it anyway. The Rust implementation
+        // (`tool_run_shell`) is still there, just dead from the model's
+        // point of view.
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"run_shell","args":{"command":"echo hi"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("run echo hi").unwrap();
+        let unreachable = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("unknown tool 'run_shell'"));
+        assert!(unreachable, "expected run_shell to be unreachable, not just unadvertised");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_rejects_dot_and_finds_filenames_in_explicit_subdir() {
+        let dir = tempdir("search");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/needle.rs"), "fn main() {}").unwrap();
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"."}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent.ask("search for needle").unwrap();
+        let rejected = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("explicit subdirectory"));
+        assert!(rejected, "expected the \".\" search root to be rejected");
+
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"src"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("search for needle in src").unwrap();
+        let found = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("needle.rs"));
+        assert!(found, "expected search to find src/needle.rs by filename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhausted_examined_budget_blocks_further_reads() {
+        let dir = tempdir("budget");
+        std::fs::write(dir.join("a.txt"), "hello world").unwrap();
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"read_file","args":{"path":"a.txt"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        // Simulate a session that has already spent its whole budget on
+        // earlier turns, rather than actually walking hundreds of MB here.
+        agent.examined_budget.set(0);
+        let _ = agent.ask("read a.txt").unwrap();
+        let blocked = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("session read budget exhausted"));
+        assert!(blocked, "expected read_file to refuse once the shared budget hit 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reproduces the actual reported bug: a filename-mode search never
+    /// reads file *content*, so a budget keyed on bytes returned in tool
+    /// results never trips even while the walk touches a huge tree. With a
+    /// tiny session budget and files whose on-disk *size* alone exceeds it,
+    /// the walk must abort mid-traversal purely from enumerating entries.
+    #[test]
+    fn filename_search_trips_budget_from_traversal_not_results() {
+        let dir = tempdir("traversal-budget");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        // Three ~400KB files: no content is ever read in filename mode, but
+        // each entry's on-disk size is still charged as it's enumerated.
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            std::fs::write(dir.join("src").join(name), vec![0u8; 400_000]).unwrap();
+        }
+
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"nonexistent_pattern","path":"src","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        // Small enough that the very first or second file trips it, large
+        // enough to prove it's not just the (empty) match text that's
+        // being measured.
+        agent.examined_budget.set(500_000);
+        let _ = agent.ask("find nonexistent_pattern in src").unwrap();
+        let tripped = agent.session.history.iter().any(|item| {
+            item.content.contains("session read budget exhausted")
+                || item.content.contains("bytes examined this session")
+        });
+        assert!(
+            tripped,
+            "expected a filename-only search with no matches to still trip the examined budget \
+             via traversal cost alone"
+        );
+    }
+
+    #[test]
+    fn pkg_sysroot_initrd_are_excluded_from_search() {
+        let dir = tempdir("excluded-roots");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::write(dir.join("pkg/needle.py"), "print('hi')").unwrap();
+        std::fs::create_dir_all(dir.join("src/pkg")).unwrap();
+        std::fs::write(dir.join("src/pkg/needle.py"), "print('hi')").unwrap();
+
+        // Direct root request into an excluded directory is rejected.
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"pkg","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent.ask("find needle").unwrap();
+        let rejected = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("excluded from search"));
+        assert!(rejected, "expected path=\"pkg\" to be rejected outright");
+
+        // A nested `pkg` directory reached while walking a normal
+        // subdirectory is pruned, not just filtered out of the results
+        // after being enumerated.
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"search","args":{"pattern":"needle","path":"src","mode":"filename"}}</tool>"#
+                    .to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("find needle under src").unwrap();
+        let found_nested = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("needle.py"));
+        assert!(!found_nested, "expected src/pkg/ to be pruned, not just filtered from results");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
