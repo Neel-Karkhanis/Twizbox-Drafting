@@ -19,6 +19,9 @@ use walkdir::WalkDir;
 use super::{Agent, AgentConfig, ApprovalPolicy};
 use crate::helpers::clip;
 
+mod encrypt;
+mod sctx;
+
 const IGNORED_PATH_NAMES: &[&str] = &[
     ".git",
     ".twizbox",
@@ -88,6 +91,174 @@ pub(super) struct ToolInfo {
 }
 
 impl Agent {
+    /// Provisions a new persistent Twizzler object holding `key`, created
+    /// with `prot` as its default protections (`ObjectCreate::def_prot`),
+    /// and returns its `ObjID`. This is the operator-driven provisioning
+    /// path (`twizbox --provision-key` / `--key-prot`, see `main.rs`) --
+    /// it's the *only* way key bytes enter the system; the running agent
+    /// and the model only ever see the resulting `ObjID`, never the bytes.
+    pub fn provision_key(
+        key: &[u8],
+        prot: twizzler_abi::object::Protections,
+    ) -> Result<(
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+    )> {
+        encrypt::provision(key, prot)
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-key <OBJID>`, see `main.rs`):
+    /// prints `DIAG:`-prefixed lines observing whether this process can
+    /// actually read the given key object's bytes. Never called by the
+    /// agent or the model. See `agent::tools::encrypt::diagnose`.
+    pub fn diagnose_key(id: twizzler::object::ObjID) {
+        encrypt::diagnose(id);
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-sctx`, see `main.rs`):
+    /// prints `DIAG:`-prefixed lines observing this process's active
+    /// security-context id and whether it resolves to a `SecCtx`. Never
+    /// called by the agent or the model. See `agent::tools::sctx::diagnose`.
+    pub fn diagnose_sctx() {
+        sctx::diagnose();
+    }
+
+    /// Configures the key object the `encrypt` tool reads from, for the
+    /// lifetime of this process. Call once, before constructing the first
+    /// `Agent` (see `main.rs`) -- delegated child agents (`tool_delegate`)
+    /// share this same process-wide configuration rather than each needing
+    /// their own, and there is deliberately no way for a tool call to
+    /// change it later. See `agent::tools::encrypt::configure_key_object`.
+    pub fn configure_key_object(key_object: Option<twizzler::object::ObjID>) {
+        encrypt::configure_key_object(key_object);
+    }
+
+    /// Operator provisioning (`twizbox --provision-routine`): writes the
+    /// ChaCha20 routine blob into a new persistent, capability-sealed object
+    /// and returns `(routine_id, signing_key_id, verifying_key_id,
+    /// entry_offset, blob_len)`. Never called by the agent or the model.
+    pub fn provision_routine(
+        prot: twizzler_abi::object::Protections,
+    ) -> Result<(
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+        u64,
+        usize,
+    )> {
+        encrypt::provision_routine(encrypt::routine_blob(), prot)
+    }
+
+    /// Operator provisioning (`twizbox --provision-io`): creates the two
+    /// agent-owned RW I/O objects the call path marshals plaintext/ciphertext
+    /// through. Returns `(input_id, output_id)`.
+    pub fn provision_io() -> Result<(twizzler::object::ObjID, twizzler::object::ObjID)> {
+        encrypt::provision_io()
+    }
+
+    /// Operator provisioning (`twizbox --provision-stack`): creates the private
+    /// stack object the routine runs its frame on, sealed with a fresh keypair.
+    /// Returns `(stack_id, signing_key_id, verifying_key_id, usable_size)`.
+    /// Never called by the agent or the model.
+    pub fn provision_stack(
+        prot: twizzler_abi::object::Protections,
+    ) -> Result<(
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+        twizzler::object::ObjID,
+        usize,
+    )> {
+        encrypt::provision_stack(prot)
+    }
+
+    /// Configures the routine object + entry offset the `encrypt` tool enters.
+    /// Call once, before constructing the first `Agent` (see `main.rs`).
+    pub fn configure_routine(id: Option<twizzler::object::ObjID>, entry: Option<u64>) {
+        encrypt::configure_routine(id, entry);
+    }
+
+    /// Configures the agent-owned input/output objects. Call once at startup.
+    pub fn configure_io(
+        input: Option<twizzler::object::ObjID>,
+        output: Option<twizzler::object::ObjID>,
+    ) {
+        encrypt::configure_io(input, output);
+    }
+
+    /// Configures the private stack object the routine runs on. Call once at
+    /// startup (see `main.rs` / `--stack-object`).
+    pub fn configure_stack(stack: Option<twizzler::object::ObjID>) {
+        encrypt::configure_stack(stack);
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-stack-residue <TEXT>`): runs the
+    /// real encrypt call path, then scans the private stack, the caller thread
+    /// stack, and the caller-saved GPRs for key/keystream residue. Prints
+    /// `RESIDUE:`-prefixed lines. Never invoked by the model. See
+    /// `agent::tools::encrypt::diagnose_stack_residue`.
+    pub fn diagnose_stack_residue(message: &str) {
+        encrypt::diagnose_stack_residue(message.as_bytes());
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-provision-residue`): measures
+    /// where the provisioning `build_secure` capability ends up and whether the
+    /// throwaway context is left attached. See `encrypt::diagnose_provision_residue`.
+    pub fn diagnose_provision_residue() {
+        encrypt::diagnose_provision_residue();
+    }
+
+    /// Operator provisioning (`twizbox --provision-keyctx`): mints the three
+    /// gated capabilities (routine READ|EXEC gated to the entry, key READ, stack
+    /// READ|WRITE) into a fresh KeyCtx, prints its `ObjID`, and verifies each
+    /// cap's signature. Returns the KeyCtx `ObjID`. Never called by the model.
+    pub fn provision_keyctx(
+        routine_obj: twizzler::object::ObjID,
+        key_obj: twizzler::object::ObjID,
+        stack_obj: twizzler::object::ObjID,
+        routine_sk: twizzler::object::ObjID,
+        key_sk: twizzler::object::ObjID,
+        stack_sk: twizzler::object::ObjID,
+    ) -> Result<twizzler::object::ObjID> {
+        encrypt::provision_keyctx(routine_obj, key_obj, stack_obj, routine_sk, key_sk, stack_sk)
+    }
+
+    /// Configures the KeyCtx object id for this process (does NOT attach it).
+    /// Call once at startup (see `main.rs` / `--keyctx-object`).
+    pub fn configure_keyctx(keyctx: Option<twizzler::object::ObjID>) {
+        encrypt::configure_keyctx(keyctx);
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-encrypt-keyctx <TEXT>`, Phase
+    /// 2b+2e): attach the KeyCtx, run the encrypt path, and post-return read the
+    /// key. See `encrypt::diagnose_encrypt_keyctx`.
+    pub fn diagnose_encrypt_keyctx(message: &str) {
+        encrypt::diagnose_encrypt_keyctx(message.as_bytes());
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-planted-read-keyctx`, Phase 2c):
+    /// attach the KeyCtx, then read the key object from ordinary agent code.
+    pub fn diagnose_planted_read_keyctx() {
+        encrypt::diagnose_planted_read_keyctx();
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-planted-jump-keyctx`, Phase 2d):
+    /// attach the KeyCtx, then call into the routine past its gated entry.
+    pub fn diagnose_planted_jump_keyctx() {
+        encrypt::diagnose_planted_jump_keyctx();
+    }
+
+    /// Operator diagnostic (`twizbox --diagnose-encrypt <TEXT>`): runs the real
+    /// `encrypt_in_ctx` call path (map routine object, transfer control into
+    /// the blob at the configured entry, marshal through the I/O objects) on
+    /// `message` and returns the ciphertext hex. Exists to exercise the call
+    /// path deterministically without a live model; the key/routine/I/O
+    /// objects must already be configured. Never invoked by the model.
+    pub fn encrypt_diagnose(message: &str) -> Result<String> {
+        let ciphertext = encrypt::encrypt_in_ctx(message.as_bytes())?;
+        Ok(encrypt::to_hex(&ciphertext))
+    }
+
     pub(super) fn build_tools(depth: usize, max_depth: usize) -> BTreeMap<&'static str, ToolInfo> {
         let mut tools = BTreeMap::new();
         tools.insert(
@@ -143,6 +314,14 @@ impl Agent {
                 schema: BTreeMap::from([("path", "str"), ("old_text", "str"), ("new_text", "str")]),
                 risky: true,
                 description: "Replace one exact text block in a file. Prefer this over write_file for existing files.",
+            },
+        );
+        tools.insert(
+            "encrypt",
+            ToolInfo {
+                schema: BTreeMap::from([("message", "str")]),
+                risky: false,
+                description: "Encrypt a message with repeating-key XOR and return the ciphertext as hex. The key is not an argument: it's read from the Twizzler key object the agent was started with (--key-object), never chosen by the model. Not cryptographically secure -- a toy cipher, not for protecting real secrets. Symmetric: hex-decoding the ciphertext and running this again with the same key object recovers the message, but this tool only encrypts.",
             },
         );
         if depth < max_depth {
@@ -212,6 +391,7 @@ impl Agent {
             "delegate" => {
                 r#"<tool>{"name":"delegate","args":{"task":"inspect README.md","max_steps":3}}</tool>"#
             }
+            "encrypt" => r#"<tool>{"name":"encrypt","args":{"message":"attack at dawn"}}</tool>"#,
             _ => "",
         }
     }
@@ -305,6 +485,22 @@ impl Agent {
                     bail!("task must not be empty");
                 }
             }
+            "encrypt" => {
+                Self::required_str(args, "message")?;
+                if !encrypt::key_configured() {
+                    bail!(
+                        "no key object configured -- start twizbox with --key-object \
+                         (provision one first with --provision-key)"
+                    );
+                }
+                if !encrypt::routine_configured() {
+                    bail!(
+                        "encrypt routine/I/O not configured -- start twizbox with \
+                         --routine-object/--routine-entry/--input-object/--output-object \
+                         (provision them first with --provision-routine and --provision-io)"
+                    );
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -323,6 +519,7 @@ impl Agent {
             "write_file" => self.tool_write_file(args),
             "patch_file" => self.tool_patch_file(args),
             "delegate" => self.tool_delegate(args),
+            "encrypt" => self.tool_encrypt(args),
             _ => Err(anyhow!("unknown tool '{name}'")),
         }
     }
@@ -804,6 +1001,28 @@ impl Agent {
         child.session.memory.task = task.to_string();
         child.session.memory.notes = vec![clip(self.history_text(), 300)];
         Ok(format!("delegate_result:\n{}", child.ask(task)?))
+    }
+
+    /// Encrypts `message` (of any bit length -- it's read as raw UTF-8
+    /// bytes, not a fixed-width integer) with repeating-key XOR (see
+    /// [`encrypt::encrypt_in_ctx`]) and returns the ciphertext as hex, since
+    /// raw ciphertext bytes are generally not valid UTF-8 and can't be
+    /// handed back as a plain tool-result string.
+    ///
+    /// The key itself never comes from `args`, and never comes back to this
+    /// function either: [`encrypt::encrypt_in_ctx`] resolves the configured
+    /// key object and does the XOR internally, so this method never sees
+    /// key bytes at all. The key is provisioned and configured out-of-band
+    /// by an operator (see `encrypt::provision` and `--key-object` in
+    /// `main.rs`) -- the model has no way to choose or even see it.
+    fn tool_encrypt(&self, args: &Map<String, Value>) -> Result<String> {
+        let message = Self::required_str(args, "message")?;
+        let ciphertext = encrypt::encrypt_in_ctx(message.as_bytes())?;
+        Ok(format!(
+            "ciphertext (hex, {} bits): {}",
+            message.len() * 8,
+            encrypt::to_hex(&ciphertext)
+        ))
     }
 
     fn str_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

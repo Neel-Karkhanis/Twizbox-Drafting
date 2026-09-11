@@ -14,3 +14,22 @@ serde_json = "1"
 ureq = { version = "3.3.0", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
+# For the `encrypt` tool's key object: the key itself lives in a persistent
+# Twizzler object (see agent::tools::encrypt), never in a model-supplied
+# string, so the crate needs the object API rather than just running as a
+# plain host process.
+twizzler = { workspace = true }
+twizzler-abi = { path = "../../lib/twizzler-abi" }
+twizzler-rt-abi = "0.99"
+# For --diagnose-sctx (agent::tools::sctx): SecCtx::try_from is the only way
+# to observe a failed security-context resolution without the process
+# aborting -- see the doc comment on `sctx::diagnose`.
+twizzler-security = { workspace = true }
+getrandom = "0.2"
+# Scrubs key-byte residue (KeyBase::bytes, provisioning-path buffers) on
+# drop -- see agent::tools::encrypt. Plain `= [0u8; N]` assignments aren't
+# reliable here: LLVM is free to prove the write is dead (the buffer is
+# about to be deallocated and never read again) and elide it, which is
+# exactly the failure mode zeroize's volatile writes + compiler fence exist
+# to prevent.
+zeroize = "1"

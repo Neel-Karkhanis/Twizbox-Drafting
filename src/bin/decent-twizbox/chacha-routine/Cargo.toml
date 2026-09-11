@@ -1,0 +1,33 @@
+# Standalone crate (its own `[workspace]`) so the root Twizzler workspace does
+# not absorb it and so `cargo` commands run here are isolated. It is NOT a
+# member of the main workspace and is never compiled as part of `twizbox`;
+# its only output that reaches `twizbox` is a flat `.text` blob extracted by
+# hand (see chacha-routine/README or the task report) and committed as a file.
+[package]
+name = "chacha-routine"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+# staticlib so `cargo rustc -- --emit obj` yields a single object file holding
+# only this crate's code (no compiler_builtins), which is what we objdump /
+# readelf / objcopy. crate-type is overridden per-invocation anyway.
+crate-type = ["staticlib"]
+
+[features]
+# Phase-4b positive control: compiles OUT the exit-time frame scrub and GPR
+# clears (see lib.rs epilogue), so `--diagnose-stack-residue` can be shown to
+# actually detect residue. Never enabled for the committed blob.
+scrub_off = []
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+# Small, predictable frames -> no __rust_probestack, no spills to .data.
+overflow-checks = false
+debug = false
