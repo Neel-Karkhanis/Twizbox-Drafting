@@ -9,3 +9,6 @@ src/data
 toolchain/src/rust/library/twizzler-abis
 Makefile
 .direnv/
+local/
+openrouter_api_key.txt
+*_api_key.txt
