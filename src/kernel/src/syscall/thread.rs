@@ -7,14 +7,18 @@ use twizzler_abi::{
     thread::ExecutionState,
     upcall::{ResumeFlags, UpcallFrame, UpcallTarget},
 };
-use twizzler_rt_abi::{Result, error::TwzError};
+use twizzler_rt_abi::{
+    Result,
+    error::{SecurityError, TwzError},
+};
+use twizzler_security::SecCtxFlags;
 
 use crate::{
     processor::{
         mp::all_processors,
         sched::{SchedFlags, lookup_thread_repr, schedule},
     },
-    security::SwitchResult,
+    security::{SwitchResult, get_sctx},
     syscall::sync::{add_to_requeue, requeue_all},
     thread::current_thread_ref,
 };
@@ -74,6 +78,15 @@ pub fn thread_ctrl(cmd: ThreadControl, target: Option<ObjID>, arg: u64, arg2: u6
         }
         ThreadControl::SetActiveSctxId => {
             let id = ObjID::from_parts([arg, arg2]);
+            // A gated context is entered only by faulting through one of its gates, never by
+            // asking for it: an explicit switch presents no gate to check.
+            if let Ok(ctx) = get_sctx(id)
+                && ctx
+                    .flags()
+                    .is_some_and(|flags| flags.contains(SecCtxFlags::GATED))
+            {
+                return [1, TwzError::Security(SecurityError::GateDenied).raw()];
+            }
             let res = current_thread_ref().unwrap().secctx.switch_context(id);
             return match res {
                 SwitchResult::NotAttached => [1, 1],

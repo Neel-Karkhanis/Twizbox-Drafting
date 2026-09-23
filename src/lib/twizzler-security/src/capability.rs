@@ -141,7 +141,7 @@ impl Cap {
     }
 
     /// checks to see if the specified ptr_offset falls in the capability's gate.
-    pub fn check_gate(&self, ptr_offset: u64, align: u64) -> Result<(), SecurityError> {
+    pub fn check_gate(&self, ptr_offset: u64) -> Result<(), SecurityError> {
         // The `offset` and `length` fields specify a region within the object. When the
         // kernel switches a thread's active context, in addition to the validity checks described
         // in section 3.x, it checks to see if the instruction pointer is in a valid gate
@@ -157,13 +157,18 @@ impl Cap {
             return Err(SecurityError::GateDenied);
         }
 
-        // the access is beyond the "end" of the gate
-        if self.gate.offset + self.gate.length < ptr_offset {
+        // the access is beyond the "end" of the gate: the region is [offset, offset + length),
+        // so offset + length is itself out of range. A gate whose end overflows is malformed,
+        // and denied rather than wrapped.
+        let Some(end) = self.gate.offset.checked_add(self.gate.length) else {
+            return Err(SecurityError::GateDenied);
+        };
+        if ptr_offset >= end {
             return Err(SecurityError::GateDenied);
         }
 
-        //NOTE: not completely sure this is how you check alignment.
-        if self.gate.align != align {
+        // the pointer must be aligned on the boundary the gate names
+        if self.gate.align == 0 || ptr_offset % self.gate.align != 0 {
             return Err(SecurityError::GateDenied);
         }
 
@@ -240,9 +245,8 @@ mod tests {
         struct Input {
             /// gates that the capability will hold
             capability_gates: Gate,
-            /// values you test
+            /// the offset you test against the gate
             ptr_offset: u64,
-            align: u64,
         }
 
         // yeah i dont need an enum for this but honestly just makes it clear when im writing
@@ -255,20 +259,28 @@ mod tests {
 
         use Expected::*;
 
-        let table: [(Input, Expected); 7] = [
+        // The gate names the region [offset, offset + length), and ptr_offset must additionally
+        // be a multiple of align. align == 0 admits nothing.
+        let table: [(Input, Expected); 14] = [
+            // --- inside the region, align 1 admits every offset ---
             (
                 Input {
                     capability_gates: Gate::new(0, 100, 1),
-                    ptr_offset: 3,
-                    align: 1,
+                    ptr_offset: 0, // the first byte of the region
                 },
                 Pass,
             ),
             (
                 Input {
                     capability_gates: Gate::new(0, 100, 1),
-                    ptr_offset: 100,
-                    align: 1,
+                    ptr_offset: 3,
+                },
+                Pass,
+            ),
+            (
+                Input {
+                    capability_gates: Gate::new(0, 100, 1),
+                    ptr_offset: 99, // the last byte of the region
                 },
                 Pass,
             ),
@@ -276,23 +288,35 @@ mod tests {
                 Input {
                     capability_gates: Gate::new(0, 10_000, 1),
                     ptr_offset: 5_000,
-                    align: 1,
                 },
                 Pass,
+            ),
+            (
+                Input {
+                    capability_gates: Gate::new(5, 10_000, 1),
+                    ptr_offset: 5, // the first byte of a non-zero-based region
+                },
+                Pass,
+            ),
+            // --- outside the region ---
+            (
+                Input {
+                    capability_gates: Gate::new(5, 10_000, 1),
+                    ptr_offset: 0, // ptr_offset too small
+                },
+                Fail,
             ),
             (
                 Input {
                     capability_gates: Gate::new(0, 100, 1),
-                    ptr_offset: 50,
-                    align: 1,
+                    ptr_offset: 100, // exactly offset + length: one past the region
                 },
-                Pass,
+                Fail,
             ),
             (
                 Input {
-                    capability_gates: Gate::new(5, 10000, 1),
-                    ptr_offset: 0, // ptr_offset too small
-                    align: 1,
+                    capability_gates: Gate::new(5, 100, 1),
+                    ptr_offset: 105, // exactly offset + length, non-zero-based
                 },
                 Fail,
             ),
@@ -300,15 +324,43 @@ mod tests {
                 Input {
                     capability_gates: Gate::new(0, 100, 1),
                     ptr_offset: 105, // ptr_offset too large
-                    align: 1,
+                },
+                Fail,
+            ),
+            // --- alignment, with a gate that actually constrains it ---
+            (
+                Input {
+                    capability_gates: Gate::new(0, 100, 4),
+                    ptr_offset: 64, // in the region and 4-aligned
+                },
+                Pass,
+            ),
+            (
+                Input {
+                    capability_gates: Gate::new(0, 100, 4),
+                    ptr_offset: 66, // in the region but not 4-aligned
                 },
                 Fail,
             ),
             (
                 Input {
-                    capability_gates: Gate::new(0, 100, 1),
-                    ptr_offset: 66,
-                    align: 4, // bad alignment
+                    capability_gates: Gate::new(8, 100, 8),
+                    ptr_offset: 24, // non-zero-based region, 8-aligned
+                },
+                Pass,
+            ),
+            (
+                Input {
+                    capability_gates: Gate::new(0, 100, 0),
+                    ptr_offset: 0, // align 0 admits nothing, not even offset 0
+                },
+                Fail,
+            ),
+            // --- a gate whose end overflows u64 is malformed, and denies ---
+            (
+                Input {
+                    capability_gates: Gate::new(u64::MAX - 1, 10, 1),
+                    ptr_offset: u64::MAX,
                 },
                 Fail,
             ),
@@ -329,7 +381,7 @@ mod tests {
             )
             .expect("Capability should have been created properly.");
 
-            let actual = match cap.check_gate(input.ptr_offset, input.align).is_ok() {
+            let actual = match cap.check_gate(input.ptr_offset).is_ok() {
                 true => Pass,
                 false => Fail,
             };
@@ -342,13 +394,12 @@ mod tests {
                  expected: {:?}
                  actual: {:?},
                  Failed for capability gates = {:#?}, where
-                 testing against: ptr_offset = {}, align = {})",
+                 testing against: ptr_offset = {})",
                 test_number,
                 expected,
                 actual,
                 input.capability_gates,
-                input.ptr_offset,
-                input.align
+                input.ptr_offset
             )
         }
     }

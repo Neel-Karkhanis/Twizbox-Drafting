@@ -77,15 +77,35 @@ impl SecurityContext {
     }
 
     /// Lookup the permission info for an object, and maybe cache it.
-    pub fn lookup(&self, _id: ObjID, default_prots: Protections) -> PermsInfo {
+    ///
+    /// `gate_off` is `Some` only when a GATED context is being evaluated for an execute access
+    /// from outside it (see [`SecCtxMgr::search_access`]): each capability must then admit that
+    /// offset through its gate. Such a lookup neither reads nor fills the cache, which is keyed
+    /// by target object alone and so cannot tell one offset from another.
+    pub fn lookup(
+        &self,
+        _id: ObjID,
+        default_prots: Protections,
+        gate_off: Option<u64>,
+    ) -> PermsInfo {
         // check the cache to see if we already have something
-        if let Some(cache_entry) = self.cache.lock().get(&_id) {
+        if gate_off.is_none()
+            && let Some(cache_entry) = self.cache.lock().get(&_id)
+        {
             return *cache_entry;
         }
 
         // by default granted permissions are going to be the most restrictive
         let mut granted_perms =
             PermsInfo::new(self.id(), Protections::empty(), Protections::empty());
+
+        // a gated context is entered only through a capability's gate, so ambient execute access
+        // never applies to it -- otherwise a thread would linger in it on any executable mapping
+        // the object's own default protections already allow.
+        let default_prots = match self.flags() {
+            Some(flags) if flags.contains(SecCtxFlags::GATED) => default_prots & !Protections::EXEC,
+            _ => default_prots,
+        };
 
         // add default perms here
         granted_perms.provide = granted_perms.provide | default_prots;
@@ -158,7 +178,9 @@ impl SecurityContext {
                         return granted_perms;
                     };
 
-                    if cap.verify_sig(v_key).is_ok() {
+                    if cap.verify_sig(v_key).is_ok()
+                        && gate_off.map_or(true, |off| cap.check_gate(off).is_ok())
+                    {
                         granted_perms.provide |= cap.protections;
                     };
                 }
@@ -170,7 +192,9 @@ impl SecurityContext {
             // no mask for target object
             // final perms are granted_perms & global_mask
             granted_perms.provide &= base.global_mask;
-            self.cache.lock().insert(_id, granted_perms.clone());
+            if gate_off.is_none() {
+                self.cache.lock().insert(_id, granted_perms.clone());
+            }
             return granted_perms;
         };
 
@@ -178,7 +202,9 @@ impl SecurityContext {
         // granted_perms & permmask & (global_mask | override_mask)
         granted_perms.provide =
             granted_perms.provide & mask.permmask & (base.global_mask | mask.ovrmask);
-        self.cache.lock().insert(_id, granted_perms.clone());
+        if gate_off.is_none() {
+            self.cache.lock().insert(_id, granted_perms.clone());
+        }
         granted_perms
     }
 
@@ -200,7 +226,7 @@ impl SecurityContext {
 impl SecCtxMgr {
     /// Lookup the permission info for an object in the active context, and maybe cache it.
     pub fn lookup(&self, id: ObjID, default_prots: Protections) -> PermsInfo {
-        self.active().lookup(id, default_prots)
+        self.active().lookup(id, default_prots, None)
     }
 
     /// Get the active context.
@@ -248,9 +274,39 @@ impl SecCtxMgr {
             return active_perms;
         };
 
+        // Leaving a gated context must not mean landing in the kernel's null context, which
+        // every user thread still has attached from before the runtime switched it away, and
+        // which the fault handler treats as "all permissions, no checks" (see
+        // `check_security`). It grants `default_prots` unconditionally, so once a gated active
+        // context masks EXEC out of its own, the null context is the first thing in this map
+        // that satisfies an execute access -- and taking it would switch enforcement off for
+        // the rest of the thread's life.
+        let active_gated = self
+            .active()
+            .flags()
+            .is_some_and(|flags| flags.contains(SecCtxFlags::GATED));
+
         // look through the other attached contexts to see if any of them match
         for (_, ctx) in &self.inner.lock().inactive {
-            let perms = ctx.lookup(access_info.target_id, default_prots);
+            if active_gated && ctx.id() == KERNEL_SCTX {
+                trace!("GATED bit set on the active context, refusing to fall into KERNEL_SCTX.");
+                continue;
+            }
+            // a gated context is entered only by executing through one of its gates: its
+            // capabilities cannot satisfy a data access from outside it, and an execute access
+            // must land on an offset one of those gates admits.
+            let gate_off = match ctx.flags() {
+                Some(flags) if flags.contains(SecCtxFlags::GATED) => {
+                    if !access_info.access_kind.contains(Protections::EXEC) {
+                        trace!("GATED bit set, skipping context for non-execute access.");
+                        continue;
+                    }
+                    Some(access_info.exec_off as u64)
+                }
+                _ => None,
+            };
+
+            let perms = ctx.lookup(access_info.target_id, default_prots, gate_off);
 
             // the perms granted by this ctx are equal to the way we are accessing the object, so
             // lets send it

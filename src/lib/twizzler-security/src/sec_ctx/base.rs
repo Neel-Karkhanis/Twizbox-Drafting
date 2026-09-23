@@ -63,6 +63,9 @@ bitflags::bitflags! {
     pub struct SecCtxFlags: u16 {
         /// Makes this `SecCtx` undetachable, meaning once its active, its not possible to detach from.
         const UNDETACHABLE = 1;
+        /// Makes this `SecCtx` gated: it cannot be entered by an explicit switch, only by a
+        /// fault on an execute access that passes a capability's gate check.
+        const GATED = 2;
     }
 }
 
