@@ -202,7 +202,7 @@ struct Args {
 
     #[arg(
         long,
-        default_value_t = 2048,
+        default_value_t = 4096,
         help = "Maximum model output tokens per step. 512 (the old default) is too tight for hosted reasoning models; lower it for small local Ollama models if you want faster steps."
     )]
     max_new_tokens: usize,
@@ -226,7 +226,7 @@ struct Args {
     #[arg(
         long,
         value_parser = parse_obj_id,
-        help = "ObjID (hex) of the Twizzler object holding the `encrypt` tool's key. Create one with --provision-key. Without this, `encrypt` is unusable -- there is no model- or config-supplied fallback key."
+        help = "ObjID (hex) of the Twizzler object holding the `sign` tool's key. Create one with --provision-key. Without this, `sign` is unusable -- there is no model- or config-supplied fallback key."
     )]
     key_object: Option<twizzler::object::ObjID>,
 
@@ -235,7 +235,7 @@ struct Args {
         value_name = "HEX_BYTES",
         num_args = 0..=1,
         default_missing_value = "",
-        help = "Provision a new persistent key object for the `encrypt` tool and exit: prints its ObjID for use with --key-object. Takes the key as hex bytes, or omit the value for a random 32-byte key."
+        help = "Provision a new persistent key object for the `sign` tool and exit: prints its ObjID for use with --key-object. Takes the key as hex bytes, or omit the value for a random 32-byte key."
     )]
     provision_key: Option<String>,
 
@@ -283,7 +283,7 @@ struct Args {
     #[arg(
         long,
         value_parser = parse_obj_id,
-        help = "ObjID (hex) of the routine object the `encrypt` tool transfers into. Create one with --provision-routine."
+        help = "ObjID (hex) of the routine object the `sign` tool transfers into. Create one with --provision-routine."
     )]
     routine_object: Option<twizzler::object::ObjID>,
 
@@ -390,6 +390,12 @@ struct Args {
 
     #[arg(
         long,
+        help = "Mint the KeyCtx WITHOUT SecCtxFlags::GATED (with --provision-keyctx/--provision-all). The no-regression control: an ordinary context holding the same three capabilities, which gate enforcement must leave exactly as it was."
+    )]
+    keyctx_no_gate: bool,
+
+    #[arg(
+        long,
         help = "Phase 2 setup (and exit): provision key (00..1f, def_prot none), routine (none), I/O, and stack (none), then mint+verify the KeyCtx over them -- all in ONE process, printing every ObjID (key_object/routine_object/entry_offset/input_object/output_object/stack_object/keyctx_object). One command so the flaky shell program-lookup is exercised once, not a dozen times."
     )]
     provision_all: bool,
@@ -397,9 +403,16 @@ struct Args {
     #[arg(
         long,
         value_parser = parse_obj_id,
-        help = "ObjID (hex) of the KeyCtx security context (from --provision-keyctx). Resolved process-wide but NOT attached at startup; attach happens only inside the --diagnose-*-keyctx subcommands."
+        help = "ObjID (hex) of the KeyCtx security context (from --provision-keyctx / --provision-all). On the normal agent path it is attached (never activated) to the REPL thread at startup so the `sign` tool can enter the routine through its gate -- then requires --key-object/--routine-object/--routine-entry/--input-object/--output-object/--stack-object as well. The --diagnose-*-keyctx subcommands attach it themselves."
     )]
     keyctx_object: Option<twizzler::object::ObjID>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Read `name value` lines (as written by --provision-all to /data/keyctx-demo.txt) and use them for any of --key-object/--routine-object/--routine-entry/--input-object/--output-object/--stack-object/--keyctx-object not given explicitly; explicit flags win. Only supplies values -- the normal agent path then runs. Exists because the shell has no quoting and mangles long lines, so seven 32-hex ids on one command line are impractical."
+    )]
+    demo_config: Option<String>,
 
     #[arg(
         long,
@@ -419,6 +432,36 @@ struct Args {
         help = "Phase 2d (and exit): sys_sctx_attach the KeyCtx, then call into routine base + 0x10000 + 0x30 (past the gated entry). Requires --routine-object/--keyctx-object."
     )]
     diagnose_planted_jump_keyctx: bool,
+
+    #[arg(
+        long,
+        help = "Compromised-agent negative run: register two extra agent tools, read_object and exec_object, that map an object by ObjID and read/execute inside it from ordinary agent code with no capability check or allowlist on the harness side (only the kernel can stop them), and append a block listing every configured ObjID to the system prompt. Without this flag the tool set and system prompt are byte-identical to normal. Works together with --demo-config; combine with the same --key-object/--routine-object/... (or --demo-config) as the normal agent path."
+    )]
+    attack_tools: bool,
+
+    #[arg(
+        long,
+        value_parser = parse_obj_id,
+        value_name = "OBJID",
+        help = "Dump (and exit) one security context: map the given security-context object and print its flags, global_mask, and every capability (target/prots/gate), then exit. Operator diagnostic; does not construct an Agent. Note: userspace has no way to ENUMERATE the contexts attached to a thread (no such syscall/API -- see agent::tools::sctx), so this dumps a context named explicitly by ObjID, not whatever is attached."
+    )]
+    dump_sctx: Option<twizzler::object::ObjID>,
+
+    #[arg(
+        long,
+        num_args = 3,
+        value_names = ["OBJID", "OFFSET", "LEN"],
+        help = "Run-and-exit compromised-agent read: call the SAME read_object primitive the --attack-tools `read_object` tool uses (map OBJID READ, resolve base_ptr + OFFSET, dereference from ordinary agent code -- no harness capability check), print the same `[attack] read_object ...` line, and print the bytes (hex) if the read returns. OFFSET is data-base-relative (hex `0x...` or decimal); LEN is in [1, 64]. No model, no Agent loop. Runs under the same attached-KeyCtx context the REPL uses, so pass --demo-config (or the --key-object/--routine-object/.../--keyctx-object flags) alongside it."
+    )]
+    diagnose_attack_read: Option<Vec<String>>,
+
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["OBJID", "OFFSET"],
+        help = "Run-and-exit compromised-agent exec: call the SAME exec_object primitive the --attack-tools `exec_object` tool uses (map OBJID READ|EXEC, resolve base_ptr + OFFSET, and indirect-call from ordinary agent code -- no harness capability check). OFFSET is data-base-relative (hex `0x...` or decimal): the gated entry printed as mapping-start offset 0x10000 by provisioning is 0xf000 here (the same virtual address). No model, no Agent loop. Requires --keyctx-object and runs under the same attached-KeyCtx context the REPL uses; pass --demo-config or all required object flags alongside it."
+    )]
+    diagnose_attack_exec: Option<Vec<String>>,
 }
 
 /// The fixed 72-byte (>1 ChaCha block) plaintext used by `--selftest`, so the
@@ -436,6 +479,150 @@ fn parse_obj_id(arg: &str) -> Result<twizzler::object::ObjID, std::num::ParseInt
 /// Parses a hex `u64` (with optional `0x` prefix), for `--routine-entry`.
 fn parse_u64_hex(arg: &str) -> Result<u64, std::num::ParseIntError> {
     u64::from_str_radix(arg.trim_start_matches("0x"), 16)
+}
+
+/// Parses the OFFSET argument of `--diagnose-attack-read` and
+/// `--diagnose-attack-exec`, mirroring the
+/// `read_object` tool's `Agent::attack_offset`: a data-base-relative offset
+/// given as `0x`-prefixed hex or as decimal.
+fn parse_attack_offset(arg: &str) -> Result<usize> {
+    let text = arg.trim();
+    match text.strip_prefix("0x") {
+        Some(hex) => usize::from_str_radix(hex, 16),
+        None => text.parse::<usize>(),
+    }
+    .map_err(|_| anyhow::anyhow!("OFFSET must be hex (0x...) or decimal, got {text:?}"))
+}
+
+/// Parses the LEN argument of `--diagnose-attack-read`, mirroring the
+/// `read_object` tool's `Agent::attack_len`: decimal, bounded to [1, 64]. The
+/// bound only caps the hex output size; it is not a security gate (the kernel,
+/// not this, decides which bytes are readable).
+fn parse_attack_len(arg: &str) -> Result<usize> {
+    let text = arg.trim();
+    let len: usize = text
+        .parse()
+        .map_err(|_| anyhow::anyhow!("LEN must be a decimal integer, got {text:?}"))?;
+    if !(1..=64).contains(&len) {
+        anyhow::bail!("LEN must be in [1, 64], got {len}");
+    }
+    Ok(len)
+}
+
+/// Where `--provision-all` writes the ObjIDs it prints, for `--demo-config` to
+/// read back. One fixed path (not a flag) so the whole demo is two commands
+/// that never carry an ObjID across the serial console by hand.
+const DEMO_CONFIG_PATH: &str = "/data/keyctx-demo.txt";
+
+/// The object ids `--provision-all` prints, as a file: one `name value` line
+/// per id in exactly the format the console output uses, so the file and the
+/// printout are interchangeable (the printout can be pasted into the file;
+/// lines this doesn't know, like `VERIFY ...`, are ignored on read). Written
+/// by `--provision-all` to [`DEMO_CONFIG_PATH`], read by `--demo-config` to
+/// fill in whichever of the corresponding flags the command line left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DemoConfig {
+    key_object: Option<twizzler::object::ObjID>,
+    routine_object: Option<twizzler::object::ObjID>,
+    routine_entry: Option<u64>,
+    input_object: Option<twizzler::object::ObjID>,
+    output_object: Option<twizzler::object::ObjID>,
+    stack_object: Option<twizzler::object::ObjID>,
+    keyctx_object: Option<twizzler::object::ObjID>,
+}
+
+impl DemoConfig {
+    /// Parses `name value` lines. Blank lines and `#` comments are skipped;
+    /// unknown names are ignored (see the type doc); a known name given
+    /// twice, or with a malformed value, is an error naming the line.
+    fn parse(text: &str) -> Result<Self> {
+        let mut config = Self::default();
+        for (index, raw_line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let name = fields.next().unwrap_or_default();
+            if !Self::KNOWN_NAMES.contains(&name) {
+                continue;
+            }
+            let value = fields
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("line {line_no}: `{name}` has no value"))?;
+            let duplicate = || anyhow::anyhow!("line {line_no}: `{name}` given more than once");
+            let slot = match name {
+                "entry_offset" => {
+                    if config.routine_entry.is_some() {
+                        return Err(duplicate());
+                    }
+                    config.routine_entry = Some(parse_u64_hex(value).with_context(|| {
+                        format!("line {line_no}: `entry_offset` value {value:?} is not hex")
+                    })?);
+                    continue;
+                }
+                "key_object" => &mut config.key_object,
+                "routine_object" => &mut config.routine_object,
+                "input_object" => &mut config.input_object,
+                "output_object" => &mut config.output_object,
+                "stack_object" => &mut config.stack_object,
+                "keyctx_object" => &mut config.keyctx_object,
+                _ => unreachable!("filtered by KNOWN_NAMES above"),
+            };
+            if slot.is_some() {
+                return Err(duplicate());
+            }
+            *slot = Some(parse_obj_id(value).with_context(|| {
+                format!("line {line_no}: `{name}` value {value:?} is not a hex ObjID")
+            })?);
+        }
+        Ok(config)
+    }
+
+    const KNOWN_NAMES: [&str; 7] = [
+        "key_object",
+        "routine_object",
+        "entry_offset",
+        "input_object",
+        "output_object",
+        "stack_object",
+        "keyctx_object",
+    ];
+
+    /// Renders the same `name value` lines `--provision-all` prints (same
+    /// names, same column, same hex widths), for writing to [`DEMO_CONFIG_PATH`].
+    fn to_text(&self) -> String {
+        let obj = |name: &str, id: Option<twizzler::object::ObjID>| {
+            id.map(|id| format!("{name:<16} {:032x}\n", id.raw()))
+                .unwrap_or_default()
+        };
+        [
+            obj("key_object", self.key_object),
+            obj("routine_object", self.routine_object),
+            self.routine_entry
+                .map(|entry| format!("{:<16} {entry:#x}\n", "entry_offset"))
+                .unwrap_or_default(),
+            obj("input_object", self.input_object),
+            obj("output_object", self.output_object),
+            obj("stack_object", self.stack_object),
+            obj("keyctx_object", self.keyctx_object),
+        ]
+        .concat()
+    }
+
+    /// Fills in whichever of the corresponding `args` flags were not given on
+    /// the command line. Explicit flags always win: a value from the file is
+    /// only used where the flag is `None`.
+    fn apply_to(&self, args: &mut Args) {
+        args.key_object = args.key_object.or(self.key_object);
+        args.routine_object = args.routine_object.or(self.routine_object);
+        args.routine_entry = args.routine_entry.or(self.routine_entry);
+        args.input_object = args.input_object.or(self.input_object);
+        args.output_object = args.output_object.or(self.output_object);
+        args.stack_object = args.stack_object.or(self.stack_object);
+        args.keyctx_object = args.keyctx_object.or(self.keyctx_object);
+    }
 }
 
 /// Decodes a hex string (`"deadbeef"`) into raw bytes, for `--provision-key`.
@@ -517,13 +704,22 @@ fn build_agent(args: &Args) -> Result<Agent> {
     Agent::configure_routine(args.routine_object, args.routine_entry);
     Agent::configure_io(args.input_object, args.output_object);
     Agent::configure_stack(args.stack_object);
-    // Resolved process-wide but deliberately NOT attached here -- attach only
-    // happens inside the explicit --diagnose-*-keyctx subcommands.
+    // Resolved process-wide here; the attach itself (attach only, never
+    // set_active) already happened on the REPL thread in `main`, before this
+    // was called -- see the `--keyctx-object` block there and
+    // `encrypt::attach_keyctx` for why a GATED context is safe to leave
+    // attached under agent code. Configure and attach stay separate so the
+    // --diagnose-*-keyctx subcommands, which attach on their own, can share
+    // this configure step.
     Agent::configure_keyctx(args.keyctx_object);
     let config = AgentConfig {
         approval_policy: ApprovalPolicy::parse(&args.approval)?,
         max_steps: args.max_steps,
         max_new_tokens: args.max_new_tokens,
+        // Compromised-agent negative run: registers read_object/exec_object and
+        // appends the ObjID block to the system prompt (see agent::tools). Off
+        // by default; when off the tool set and prompt are byte-identical.
+        attack_tools: args.attack_tools,
         ..AgentConfig::default()
     };
     if let Some(session_id) = session_id {
@@ -534,7 +730,19 @@ fn build_agent(args: &Args) -> Result<Agent> {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // --demo-config only supplies values for object flags left off the
+    // command line (explicit flags win); it is not a run-and-exit flag, so
+    // whatever follows -- normally the REPL -- runs exactly as if those flags
+    // had been typed. Applied first, before any subcommand looks at `args`.
+    if let Some(path) = &args.demo_config {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("--demo-config: failed to read {path}"))?;
+        let config = DemoConfig::parse(&text)
+            .with_context(|| format!("--demo-config: failed to parse {path}"))?;
+        config.apply_to(&mut args);
+    }
 
     if let Some(hex_bytes) = &args.provision_key {
         let key = if hex_bytes.is_empty() {
@@ -640,8 +848,16 @@ fn main() -> Result<()> {
         let stack_sk = args
             .stack_signkey
             .context("--provision-keyctx requires --stack-signkey")?;
-        Agent::provision_keyctx(routine, key, stack, routine_sk, key_sk, stack_sk)
-            .context("failed to provision KeyCtx")?;
+        Agent::provision_keyctx(
+            routine,
+            key,
+            stack,
+            routine_sk,
+            key_sk,
+            stack_sk,
+            !args.keyctx_no_gate,
+        )
+        .context("failed to provision KeyCtx")?;
         return Ok(());
     }
 
@@ -663,8 +879,33 @@ fn main() -> Result<()> {
         println!("stack_object     {:032x}", stack_id.raw());
         // Mint + verify the KeyCtx over the just-provisioned objects (prints
         // keyctx_object + three VERIFY lines).
-        Agent::provision_keyctx(routine_id, key_id, stack_id, routine_sk, key_sk, stack_sk)
-            .context("provision-all: keyctx")?;
+        let keyctx_id = Agent::provision_keyctx(
+            routine_id,
+            key_id,
+            stack_id,
+            routine_sk,
+            key_sk,
+            stack_sk,
+            !args.keyctx_no_gate,
+        )
+        .context("provision-all: keyctx")?;
+        // Also write the seven ids just printed to DEMO_CONFIG_PATH, in the
+        // same `name value` format, so the next invocation can pick them up
+        // with --demo-config instead of the operator retyping them across a
+        // console that mangles long lines. Everything above is already on
+        // the console, so a failed write loses nothing except the shortcut.
+        let demo_config = DemoConfig {
+            key_object: Some(key_id),
+            routine_object: Some(routine_id),
+            routine_entry: Some(entry),
+            input_object: Some(input_id),
+            output_object: Some(output_id),
+            stack_object: Some(stack_id),
+            keyctx_object: Some(keyctx_id),
+        };
+        std::fs::write(DEMO_CONFIG_PATH, demo_config.to_text())
+            .with_context(|| format!("provision-all: failed to write {DEMO_CONFIG_PATH}"))?;
+        println!("demo_config      {DEMO_CONFIG_PATH}");
         return Ok(());
     }
 
@@ -762,6 +1003,125 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Placed LAST in the run-and-exit dispatch order (after every --provision-*
+    // / --diagnose-* / --selftest* above) so it can never shadow another
+    // subcommand: a --dump-sctx anywhere on the line still lets those run. It is
+    // run-and-exit itself, so it returns before the normal agent path.
+    if let Some(id) = args.dump_sctx {
+        Agent::dump_sctx(id);
+        return Ok(());
+    }
+
+    // ---- Normal agent path (the REPL, or a one-shot prompt) from here on. ----
+
+    // Attack diagnostics are meaningful only under the explicitly attached
+    // KeyCtx. Refuse an ambient-context run instead of producing a misleading
+    // result. `--demo-config` has already populated `args.keyctx_object` here.
+    if args.keyctx_object.is_none() {
+        let attack_flag = if args.diagnose_attack_exec.is_some() {
+            Some("--diagnose-attack-exec")
+        } else if args.diagnose_attack_read.is_some() {
+            Some("--diagnose-attack-read")
+        } else {
+            None
+        };
+        if let Some(flag) = attack_flag {
+            anyhow::bail!("{flag} requires --keyctx-object (directly or via --demo-config)");
+        }
+    }
+
+    // Operator-footgun check, not a security boundary: each object flag must
+    // name a different object. Done before anything can call into the
+    // routine, and over the ids as finally resolved (after --demo-config).
+    Agent::check_distinct_objects(&[
+        ("--key-object", args.key_object),
+        ("--routine-object", args.routine_object),
+        ("--input-object", args.input_object),
+        ("--output-object", args.output_object),
+        ("--stack-object", args.stack_object),
+        ("--keyctx-object", args.keyctx_object),
+    ])?;
+
+    // Attach the KeyCtx to this (REPL) thread -- attach only; it is never
+    // set active from here, and cannot be (GATED => GateDenied). This is the
+    // same sys_sctx_attach the --diagnose-*-keyctx subcommands make; see
+    // `encrypt::attach_keyctx` for why leaving a GATED context attached under
+    // agent code is safe. Without --keyctx-object nothing here runs and the
+    // process behaves exactly as before.
+    if let Some(keyctx) = args.keyctx_object {
+        let missing = [
+            ("--key-object", args.key_object.is_none()),
+            ("--routine-object", args.routine_object.is_none()),
+            ("--routine-entry", args.routine_entry.is_none()),
+            ("--input-object", args.input_object.is_none()),
+            ("--output-object", args.output_object.is_none()),
+            ("--stack-object", args.stack_object.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(name, is_missing)| is_missing.then_some(name))
+        .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "--keyctx-object also requires --key-object, --routine-object, --routine-entry, \
+                 --input-object, --output-object, and --stack-object (or --demo-config); \
+                 missing: {}",
+                missing.join(", ")
+            );
+        }
+        let (attach, active) = Agent::attach_keyctx(keyctx);
+        println!(
+            "KEYCTX keyctx={:032x} attach={} active_sctx={:032x}",
+            keyctx.raw(),
+            match &attach {
+                Ok(()) => "Ok".to_string(),
+                Err(error) => format!("Err({error:#})"),
+            },
+            active.raw()
+        );
+        // A KeyCtx that did not attach would leave `sign` faulting at the
+        // routine entry later (a wedged thread, not an error), so stop now.
+        attach.context("failed to attach the KeyCtx on the agent path")?;
+    }
+
+    // The read-attack run-and-exit branch. Placed here -- after
+    // every --provision-*/--diagnose-*/--dump-sctx branch above, and after this
+    // normal-path setup (the distinct-object check and the `Agent::attach_keyctx`
+    // just above) -- for two reasons: (1) it can never shadow another
+    // subcommand, and (2) it runs under the exact same attached-KeyCtx context
+    // the REPL runs under, which is why it needs --demo-config / the object
+    // flags. It then returns before `build_agent`, so no model client is built
+    // and no Agent loop runs. It calls the SAME read_object primitive the
+    // --attack-tools `read_object` tool calls (`encrypt::attack_read_object` ->
+    // `read_object_bytes`, via `Agent::diagnose_attack_read`) and prints the
+    // identical `[attack] read_object ...` line.
+    if let Some(values) = &args.diagnose_attack_read {
+        // clap `num_args = 3` guarantees exactly three values are present.
+        let (objid_raw, offset_raw, len_raw) = (&values[0], &values[1], &values[2]);
+        let objid = parse_obj_id(objid_raw.trim())
+            .map_err(|_| anyhow::anyhow!("--diagnose-attack-read OBJID must be hex, got {objid_raw:?}"))?;
+        let offset = parse_attack_offset(offset_raw)?;
+        let len = parse_attack_len(len_raw)?;
+        Agent::diagnose_attack_read(objid, offset, len);
+        return Ok(());
+    }
+
+    // The final run-and-exit branch, after every other dispatch and after the
+    // same KeyCtx attachment used by the REPL. It calls the shared primitive
+    // used by the model-facing `exec_object` tool, then exits before any model
+    // client or Agent loop is built.
+    if let Some(values) = &args.diagnose_attack_exec {
+        // clap `num_args = 2` guarantees exactly two values are present.
+        let (objid_raw, offset_raw) = (&values[0], &values[1]);
+        let objid = parse_obj_id(objid_raw.trim()).map_err(|_| {
+            anyhow::anyhow!(
+                "--diagnose-attack-exec OBJID must be hex, got {objid_raw:?}"
+            )
+        })?;
+        let offset = parse_attack_offset(offset_raw)?;
+        Agent::diagnose_attack_exec(objid, offset);
+        return Ok(());
+    }
+
     let mut agent = build_agent(&args)?;
 
     println!(
@@ -816,5 +1176,112 @@ fn main() -> Result<()> {
             Ok(answer) => println!("{answer}"),
             Err(error) => eprintln!("{error:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod demo_config_tests {
+    //! `--demo-config` / `--provision-all` file round trip and precedence.
+    //! Pure text handling -- no Twizzler object is touched -- so these run
+    //! on the host.
+
+    use super::*;
+
+    fn id(n: u128) -> twizzler::object::ObjID {
+        twizzler::object::ObjID::from(n)
+    }
+
+    /// `Args` with no object flags given, the way `--demo-config` alone
+    /// would leave it. Built through clap so this stays in step with the real
+    /// defaults rather than a hand-rolled struct literal.
+    fn bare_args() -> Args {
+        Args::try_parse_from(["twizbox"]).unwrap()
+    }
+
+    #[test]
+    fn provision_all_text_parses_back_to_the_same_config() {
+        let written = DemoConfig {
+            key_object: Some(id(0x1)),
+            routine_object: Some(id(0x2)),
+            routine_entry: Some(0x10000),
+            input_object: Some(id(0x3)),
+            output_object: Some(id(0x4)),
+            stack_object: Some(id(0x5)),
+            keyctx_object: Some(id(0xabcdef0123456789abcdef0123456789)),
+        };
+        let text = written.to_text();
+        // Same `name value` format the console printout uses: 16-wide name
+        // column, 32-hex ids, `0x`-prefixed entry offset.
+        assert!(text.contains("key_object       00000000000000000000000000000001\n"), "{text}");
+        assert!(text.contains("entry_offset     0x10000\n"), "{text}");
+        assert!(text.contains("keyctx_object    abcdef0123456789abcdef0123456789\n"), "{text}");
+        assert_eq!(DemoConfig::parse(&text).unwrap(), written);
+    }
+
+    #[test]
+    fn parse_ignores_unknown_lines_comments_and_blanks() {
+        // The whole --provision-all printout pasted in, VERIFY lines and all.
+        let text = "\
+# pasted from the console
+key_object       00000000000000000000000000000001
+
+routine_object   00000000000000000000000000000002
+entry_offset     0x10000
+keyctx_flags     GATED
+routine_cap      target=00000000000000000000000000000002 prots=READ|EXEC gate=Gate { offset: 0x10000, length: 1, align: 1 }
+VERIFY total_caps=3 all_verified=true
+keyctx_object    00000000000000000000000000000007
+";
+        let config = DemoConfig::parse(text).unwrap();
+        assert_eq!(config.key_object, Some(id(1)));
+        assert_eq!(config.routine_object, Some(id(2)));
+        assert_eq!(config.routine_entry, Some(0x10000));
+        assert_eq!(config.keyctx_object, Some(id(7)));
+        assert_eq!(config.input_object, None);
+    }
+
+    #[test]
+    fn parse_rejects_bad_values_duplicates_and_missing_values() {
+        let bad = DemoConfig::parse("key_object zz\n").unwrap_err();
+        assert!(format!("{bad:#}").contains("line 1"), "{bad:#}");
+        let dup = DemoConfig::parse("stack_object 1\nstack_object 2\n").unwrap_err();
+        assert!(format!("{dup:#}").contains("more than once"), "{dup:#}");
+        let missing = DemoConfig::parse("entry_offset\n").unwrap_err();
+        assert!(format!("{missing:#}").contains("has no value"), "{missing:#}");
+    }
+
+    #[test]
+    fn explicit_flags_win_over_file_values() {
+        let mut args = bare_args();
+        args.key_object = Some(id(0xaa));
+        args.routine_entry = Some(0x20000);
+        let file = DemoConfig {
+            key_object: Some(id(0x1)),
+            routine_object: Some(id(0x2)),
+            routine_entry: Some(0x10000),
+            input_object: Some(id(0x3)),
+            output_object: Some(id(0x4)),
+            stack_object: Some(id(0x5)),
+            keyctx_object: Some(id(0x6)),
+        };
+        file.apply_to(&mut args);
+        // Explicit values kept ...
+        assert_eq!(args.key_object, Some(id(0xaa)));
+        assert_eq!(args.routine_entry, Some(0x20000));
+        // ... everything else filled from the file.
+        assert_eq!(args.routine_object, Some(id(0x2)));
+        assert_eq!(args.input_object, Some(id(0x3)));
+        assert_eq!(args.output_object, Some(id(0x4)));
+        assert_eq!(args.stack_object, Some(id(0x5)));
+        assert_eq!(args.keyctx_object, Some(id(0x6)));
+    }
+
+    #[test]
+    fn demo_config_is_not_a_run_and_exit_flag() {
+        // Only supplies values: parsing it leaves every run-and-exit flag off,
+        // so the normal agent path is what follows.
+        let args = Args::try_parse_from(["twizbox", "--demo-config", "/data/keyctx-demo.txt"]).unwrap();
+        assert_eq!(args.demo_config.as_deref(), Some("/data/keyctx-demo.txt"));
+        assert!(!args.provision_all && !args.selftest && args.diagnose_encrypt_keyctx.is_none());
     }
 }

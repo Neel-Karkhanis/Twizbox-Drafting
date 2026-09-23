@@ -38,6 +38,9 @@ pub struct OpenRouterModelClient {
     /// std pal (e.g. `std::env::split_paths` just panics), so new config
     /// surface in this crate goes through clap flags instead.
     raw: bool,
+    /// Whether `model` accepts native `tools` on OpenRouter; see
+    /// `probe_native_tools`. Drives `supports_chat()`.
+    native_tools: bool,
 }
 
 impl OpenRouterModelClient {
@@ -64,16 +67,48 @@ impl OpenRouterModelClient {
             // same thing. Keep Nagle's algorithm on.
             .no_delay(false)
             .build();
+        let agent: Agent = config.into();
+        let base_url = base_url.trim_end_matches('/').to_string();
+        let native_tools = probe_native_tools(&agent, &base_url, &model);
         Self {
             model,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url,
             api_key,
             temperature,
             top_p,
-            agent: config.into(),
+            agent,
             raw,
+            native_tools,
         }
     }
+}
+
+/// Asks OpenRouter's public endpoints listing whether any provider serving
+/// `model` accepts `tools`. Some models (e.g. Venice's Dolphin) don't, and
+/// OpenRouter 404s any request that includes tools for them -- those fall
+/// back to the legacy `<tool>`/`<final>` XML loop instead. Anything that
+/// can't be resolved (presets, network errors, unexpected JSON) keeps the
+/// native path, which was the unconditional behavior before this check.
+fn probe_native_tools(agent: &Agent, base_url: &str, model: &str) -> bool {
+    let body = agent
+        .get(format!("{base_url}/models/{model}/endpoints"))
+        .call()
+        .ok()
+        .filter(|response| response.status().is_success())
+        .and_then(|mut response| response.body_mut().read_to_string().ok());
+    let endpoints = body
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|value| value.pointer("/data/endpoints").cloned());
+    let Some(Value::Array(endpoints)) = endpoints else {
+        return true;
+    };
+    endpoints.is_empty()
+        || endpoints.iter().any(|endpoint| {
+            endpoint
+                .get("supported_parameters")
+                .and_then(Value::as_array)
+                .is_some_and(|params| params.iter().any(|param| param == "tools"))
+        })
 }
 
 impl ModelClient for OpenRouterModelClient {
@@ -159,7 +194,7 @@ impl ModelClient for OpenRouterModelClient {
     }
 
     fn supports_chat(&self) -> bool {
-        true
+        self.native_tools
     }
 
     fn chat(

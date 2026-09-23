@@ -75,6 +75,12 @@ pub struct Agent {
     depth: usize,
     max_depth: usize,
     read_only: bool,
+    /// Compromised-agent negative run (`--attack-tools`). When false (the
+    /// default, and always for delegated children), the tool set and both
+    /// system prompts are byte-identical to a build without this field. When
+    /// true, `build_tools` registers `read_object`/`exec_object` and the
+    /// prompt paths append `attack_prompt_block`. See `tools::build_tools`.
+    attack_tools: bool,
     session: Session,
     tools: BTreeMap<&'static str, ToolInfo>,
     prefix: String,
@@ -103,6 +109,10 @@ pub struct AgentConfig {
     pub depth: usize,
     pub max_depth: usize,
     pub read_only: bool,
+    /// See `Agent::attack_tools`. Defaults to false; only `main.rs`'s
+    /// `--attack-tools` sets it, and delegated children never inherit it
+    /// (`tool_delegate` builds its own `AgentConfig`).
+    pub attack_tools: bool,
 }
 
 impl Default for AgentConfig {
@@ -114,6 +124,7 @@ impl Default for AgentConfig {
             depth: 0,
             max_depth: 1,
             read_only: false,
+            attack_tools: false,
         }
     }
 }
@@ -137,7 +148,7 @@ impl Agent {
             history: Vec::new(),
             memory: Memory::default(),
         });
-        let tools = Self::build_tools(config.depth, config.max_depth);
+        let tools = Self::build_tools(config.depth, config.max_depth, config.attack_tools);
         let root = workspace.repo_root.clone();
         let mut agent = Self {
             model_client,
@@ -150,6 +161,7 @@ impl Agent {
             depth: config.depth,
             max_depth: config.max_depth,
             read_only: config.read_only,
+            attack_tools: config.attack_tools,
             session,
             tools,
             prefix: String::new(),
@@ -577,6 +589,57 @@ mod smoke_tests {
             .iter()
             .any(|item| item.content.contains("unknown tool 'run_shell'"));
         assert!(unreachable, "expected run_shell to be unreachable, not just unadvertised");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The signing tool is advertised as `sign` (the old `encrypt` name is
+    /// gone from both the catalogue and dispatch), takes only `message`, and
+    /// -- with no key object configured, as in this test process -- refuses
+    /// at validation with the operator-facing hint rather than reaching the
+    /// routine. Validation failing means `tool_sign` (and so the `[ledger]`
+    /// line, which is only written once the routine is actually attempted)
+    /// never runs; nothing here maps a Twizzler object.
+    #[test]
+    fn sign_is_advertised_and_refuses_without_a_key_object() {
+        let dir = tempdir("sign");
+        let mut agent = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"sign","args":{"message":"attack at dawn"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let prefix = agent.build_prefix();
+        assert!(prefix.contains("- sign(message: str)"), "{prefix}");
+        assert!(prefix.contains("Ed25519"), "{prefix}");
+        assert!(!prefix.contains("encrypt("), "{prefix}");
+        assert!(!prefix.contains("XOR"), "{prefix}");
+        assert!(agent.tool_specs().iter().any(|spec| spec.name == "sign"));
+        assert!(agent.tool_specs().iter().all(|spec| spec.name != "encrypt"));
+
+        let _ = agent.ask("sign this").unwrap();
+        let refused = agent
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("no key object configured"));
+        assert!(refused, "expected sign to be refused at validation with no --key-object");
+
+        // And the old name is not merely unadvertised but unreachable.
+        let mut agent2 = build_agent(
+            &dir,
+            vec![
+                r#"<tool>{"name":"encrypt","args":{"message":"attack at dawn"}}</tool>"#.to_string(),
+                "<final>done</final>".to_string(),
+            ],
+        );
+        let _ = agent2.ask("encrypt this").unwrap();
+        let unreachable = agent2
+            .session
+            .history
+            .iter()
+            .any(|item| item.content.contains("unknown tool 'encrypt'"));
+        assert!(unreachable, "expected the old encrypt name to be an unknown tool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
