@@ -3,3 +3,5 @@ __pycache__/
 workspace/*
 !workspace/.gitkeep
 .venv/
+audit.jsonl
+.pytest_cache/

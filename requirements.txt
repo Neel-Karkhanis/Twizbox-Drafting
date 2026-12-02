@@ -1,1 +1,4 @@
 anthropic
+cryptography
+pytest
+pytest-timeout
