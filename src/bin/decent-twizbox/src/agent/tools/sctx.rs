@@ -1,13 +1,11 @@
-//! Operator diagnostic for this process's active security context
-//! (`twizbox --diagnose-sctx`, never called by the agent or the model).
+//! Operator diagnostics for security contexts (`twizbox --diagnose-sctx` and
+//! `--dump-sctx`, never called by the agent or the model).
 //!
-//! Exists to answer, empirically, a question the `sign` tool's own
-//! doc comments leave open (see `agent::tools::encrypt::provision` and
-//! `::diagnose`, and `SecureBuilderExt::build_secure` in
-//! `twizzler-security`): is this process's active security-context id
-//! actually a real, mappable `SecCtxBase` object -- the thing
-//! `SecCtx::active_ctx()` (and anything built on it, like `build_secure`)
-//! needs in order to work at all.
+//! [`diagnose`] answers whether this process's active security-context id is
+//! a real, mappable `SecCtxBase` object -- the thing `SecCtx::active_ctx()`
+//! (and anything built on it, like `build_secure`) needs in order to work at
+//! all. [`dump_sctx`] prints one context's flags, mask and capabilities, which
+//! is how the per-task contexts minted by the credential broker are inspected.
 //!
 //! # Why there is no "enumerate my attached contexts" here
 //!
@@ -89,19 +87,17 @@ fn cap_gate_debug(cap: &Cap) -> String {
 /// `twizbox --dump-sctx <objid>` (see `main.rs`); never called by the agent
 /// or the model.
 ///
-/// This is the Part A fallback for the (non-existent) "enumerate attached
-/// contexts" path -- see the module doc: it can only dump a context named
-/// explicitly, not discover which ones a thread has attached. It is the same
-/// read-back `provision_keyctx`'s own `verify_keyctx` does, but over an
-/// arbitrary context object and printing (not signature-checking) each cap.
+/// This is the fallback for the (non-existent) "enumerate attached contexts"
+/// path -- see the module doc: it can only dump a context named explicitly,
+/// not discover which ones a thread has attached. It prints each cap; it does
+/// not signature-check them.
 ///
 /// Reads the context's `SecCtxBase` and the `Cap`s stored after it, so it
-/// only works on a context object this process can actually read (e.g. a
-/// KeyCtx minted here, created with `def_prot = READ|WRITE`). If the kernel
+/// only works on a context object this process can actually read. If the kernel
 /// denies the read under the active context, the deref faults and the thread
 /// wedges rather than returning -- so the mapping address is announced and
 /// stdout flushed *before* the first field is touched, matching the
-/// `--diagnose-*` convention (see `encrypt::read_key_first_n`).
+/// `--diagnose-*` convention.
 pub(super) fn dump_sctx(id: ObjID) {
     use std::io::Write;
 
@@ -114,8 +110,8 @@ pub(super) fn dump_sctx(id: ObjID) {
 
     // The map itself reads nothing (it records a MapRegion; the base-pointer
     // arithmetic below reads nothing either), so this line always prints even
-    // if reading the base then faults. Mapped READ|WRITE to match how a KeyCtx
-    // is created (def_prot = READ|WRITE) and how `SecCtx::try_from` maps it.
+    // if reading the base then faults. Mapped READ|WRITE to match how
+    // `SecCtx::try_from` maps it.
     let ctx_obj = match Object::<SecCtxBase>::map(id, MapFlags::READ | MapFlags::WRITE) {
         Ok(obj) => obj,
         Err(error) => {

@@ -11,10 +11,17 @@
 use std::path::Path;
 
 fn main() {
-    for path in ["local/openrouter_api_key.txt", "local/default_model.txt"] {
+    // The caveat-routine blob (see caveat-routine/README.md). Empty means "not
+    // built yet": the broker then declines every write, make and delete.
+    for path in [
+        "local/openrouter_api_key.txt",
+        "local/default_model.txt",
+        "caveat-routine/blob/caveat.blob",
+        "caveat-routine/blob/entry_offset",
+    ] {
         let path = Path::new(path);
         if !path.exists() {
-            std::fs::create_dir_all(path.parent().unwrap()).expect("failed to create local/");
+            std::fs::create_dir_all(path.parent().unwrap()).expect("failed to create the placeholder directory");
             std::fs::write(path, "").expect("failed to create placeholder file");
         }
         println!("cargo:rerun-if-changed={}", path.display());

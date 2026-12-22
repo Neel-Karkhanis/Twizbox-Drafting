@@ -19,7 +19,7 @@ use twizzler_rt_abi::{
 };
 
 use self::{
-    object::{sys_new_handle, sys_sctx_attach, sys_unbind_handle},
+    object::{sys_new_handle, sys_sctx_attach, sys_sctx_revoke, sys_unbind_handle},
     thread::thread_ctrl,
 };
 use crate::{
@@ -484,6 +484,14 @@ fn do_syscall_entry<T: SyscallContext + core::fmt::Debug>(context: &mut T) {
             let lo = context.arg1();
             let id = ObjID::from_parts([hi, lo]);
             let result = sys_sctx_attach(id).map(|_| 0u64);
+            let (code, val) = convert_result_to_codes(result, zero_ok, one_err);
+            context.set_return_values(code, val);
+        }
+        Syscall::SctxRevoke => {
+            let hi = context.arg0();
+            let lo = context.arg1();
+            let id = ObjID::from_parts([hi, lo]);
+            let result = sys_sctx_revoke(id).map(|_| 0u64);
             let (code, val) = convert_result_to_codes(result, zero_ok, one_err);
             context.set_return_values(code, val);
         }

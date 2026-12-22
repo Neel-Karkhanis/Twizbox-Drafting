@@ -249,12 +249,30 @@ pub fn sys_unbind_handle(id: ObjID) {
 // Note: placeholder types
 pub fn sys_sctx_attach(id: ObjID) -> Result<u32> {
     let sctx = get_sctx(id)?;
+    // A revoked context is never usable again; attaching it would only re-expose page tables
+    // that revocation already emptied.
+    if sctx.is_revoked() {
+        return Err(ArgumentError::InvalidArgument.into());
+    }
 
     let current_thread = current_thread_ref().unwrap();
     let current_context = current_memory_context().unwrap();
     current_context.register_sctx(sctx.id(), ArchContext::new());
     current_thread.secctx.attach(sctx)?;
 
+    Ok(0)
+}
+
+/// Make a context's revocation immediate. Unprivileged on purpose: the context object must
+/// already carry `SecCtxFlags::REVOKED`, which only a writer of that object can set, so this can
+/// only enforce what the object says -- remove access, never grant it. See
+/// [`crate::security::revoke`].
+pub fn sys_sctx_revoke(id: ObjID) -> Result<u32> {
+    let sctx = get_sctx(id)?;
+    if !sctx.is_revoked() {
+        return Err(ArgumentError::InvalidArgument.into());
+    }
+    crate::security::revoke(&sctx);
     Ok(0)
 }
 

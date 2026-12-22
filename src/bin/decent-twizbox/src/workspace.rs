@@ -26,6 +26,25 @@ pub struct WorkspaceContext {
 }
 
 impl WorkspaceContext {
+    /// The context for an agent running under `twizbox-broker`. Reads nothing
+    /// from disk and runs no `git`: the workspace is the broker's set of
+    /// sealed objects, and the agent sees file contents only through a
+    /// credential. `local_dir` is only where the agent keeps its own session
+    /// files.
+    pub fn brokered(local_dir: impl AsRef<Path>) -> Self {
+        let local_dir = local_dir.as_ref().to_path_buf();
+        Self {
+            cwd: PathBuf::from("."),
+            repo_root: local_dir,
+            branch: "-".to_string(),
+            default_branch: "-".to_string(),
+            status: "managed by twizbox-broker: files are sealed objects, readable only through                      this request's read credential"
+                .to_string(),
+            recent_commits: Vec::new(),
+            project_docs: BTreeMap::new(),
+        }
+    }
+
     pub fn build(cwd: impl AsRef<Path>) -> Self {
         let cwd = cwd
             .as_ref()

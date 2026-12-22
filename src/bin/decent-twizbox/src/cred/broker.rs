@@ -1,0 +1,921 @@
+//! The broker: the trusted side's request handler. One task per user prompt.
+//!
+//! Ported from the Python draft's `main.py` `Broker`. Per task it keeps the
+//! classifier's decision for each tool (validated caveats, or a decline
+//! reason) and what was issued for it. Grants are re-bound in code when the
+//! files made this task change; only a new single-use `make` goes back to the
+//! classifier.
+//!
+//! What a grant turns into is the [`Authority`]'s business (the Twizzler one
+//! mints kernel-checked capabilities, see `cred::authority`). This module only
+//! decides *what* to grant, which keeps it testable without a kernel.
+//!
+//! - **read** (`request_credentials`): resolved once into an exact set of file
+//!   objects, each given a READ capability in a per-task context the agent
+//!   attaches. The kernel does every check.
+//! - **write / make / delete** (`prepare`, one call per file): the path is
+//!   checked here against the bound caveats (root, recursive, deny_names,
+//!   allowed_suffixes, named paths, allow_dirs, only_created_this_task), then
+//!   the broker adds one permission entry to the task's caveat routine and
+//!   gives the task's GATED context a READ|WRITE capability on that file. The
+//!   routine enforces the entry (op, file identity, max_bytes, max_uses) on
+//!   every call; the kernel ensures nothing else can write the file.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+use super::caveats::{Caveats, DEFAULT_DENY, Tool, inside, normalize_path, split_path};
+use super::minter::{Minter, bind};
+use super::routine::{DONE_DELETE, DONE_MAKE, MAX_ENTRIES, OP_DELETE, OP_MAKE, OP_WRITE};
+
+/// A security context holds capabilities for at most this many objects
+/// (`twizzler_security::SEC_CTX_MAP_LEN`). A read grant covering more files
+/// than this is declined rather than silently truncated.
+pub const MAX_FILES_PER_CONTEXT: usize = 64;
+
+/// The workspace as the broker sees it.
+#[derive(Debug, Clone, Default)]
+pub struct Manifest {
+    /// Workspace-relative path -> the sealed object holding that file.
+    /// Directories are implied by the paths.
+    pub files: BTreeMap<String, u128>,
+    /// Object -> the identity tag stamped in its header.
+    pub tags: BTreeMap<u128, u128>,
+}
+
+/// Where the agent calls the task's caveat routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutineInfo {
+    pub object: u128,
+    /// The GATED task context to attach.
+    pub context: u128,
+    /// Object offset of the gated entry.
+    pub entry: u64,
+}
+
+/// What the routine recorded for one permission entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryState {
+    pub uses: u32,
+    pub status: u32,
+    pub len: u64,
+}
+
+/// One permission entry for the task's routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntrySpec {
+    pub target: u128,
+    pub tag: u128,
+    pub ops: u32,
+    /// 0 = unlimited.
+    pub max_uses: u32,
+    pub max_bytes: u64,
+}
+
+/// Turns grants into enforcement.
+pub trait Authority {
+    /// Make READ access to exactly `objects` available to the agent for
+    /// `task`. Returns the id of the security context to attach.
+    fn grant_read(&mut self, task: &str, objects: &[u128]) -> Result<u128>;
+    /// The task's caveat routine, created on first use. Fails if the routine
+    /// blob isn't available.
+    fn routine(&mut self, task: &str) -> Result<RoutineInfo>;
+    /// Add a permission entry to the task's routine (and give the task
+    /// context write access to its target). Returns the entry index.
+    fn add_entry(&mut self, task: &str, entry: EntrySpec) -> Result<u32>;
+    /// A new, empty sealed file object for `make`: `(object, tag)`.
+    fn new_slot(&mut self, task: &str) -> Result<(u128, u128)>;
+    /// What the task's routine has done so far, per entry. Empty if the task
+    /// has no routine.
+    fn routine_state(&mut self, task: &str) -> Result<Vec<EntryState>>;
+    /// Revoke everything granted for `task`.
+    fn end_task(&mut self, task: &str) -> Result<()>;
+    /// Permanently delete a workspace object (a file deleted in a finished task).
+    fn delete_object(&mut self, id: u128);
+    /// The security objects made for `task`, as `(label, object, note)`.
+    /// Only used to hand real targets to the attack tools.
+    fn task_objects(&self, task: &str) -> Vec<(String, u128, String)>;
+}
+
+enum Template {
+    Granted { caveats: Caveats, reasoning: String },
+    Declined(String),
+}
+
+struct Issued {
+    caveats: Caveats,
+    reply: Value,
+}
+
+/// A permission entry the broker added this task, and whether its outcome
+/// (a made or deleted file) has been folded into the manifest yet.
+struct EntryMeta {
+    tool: Tool,
+    path: String,
+    target: u128,
+    tag: u128,
+    applied: bool,
+}
+
+struct Task {
+    id: String,
+    prompt: String,
+    templates: BTreeMap<Tool, Template>,
+    issued: BTreeMap<Tool, Issued>,
+    /// Files made this task (fed to [`bind`]).
+    created: BTreeSet<String>,
+    entries: Vec<EntryMeta>,
+    /// Objects of files deleted this task, reclaimed when it ends.
+    deleted: Vec<u128>,
+}
+
+pub struct Broker<A: Authority> {
+    minter: Minter,
+    authority: A,
+    manifest: Manifest,
+    read_prompt: Box<dyn FnMut() -> Option<String>>,
+    log: Box<dyn Fn(&str)>,
+    task: Option<Task>,
+    /// Negative-test mode (`twizbox-broker --attack-tools`): answer
+    /// `attack_targets` with every real object id.
+    attack_mode: bool,
+    /// The last finished task's objects, now revoked, for reuse attacks.
+    previous: Vec<(String, u128, String)>,
+}
+
+/// Which paths a read grant shows in listings, and which it lets the agent
+/// open. Mirrors the draft verifier's root/recursive/deny_names/paths checks,
+/// but resolved once, up front, into an exact object set.
+pub fn read_coverage(cav: &Caveats, manifest: &Manifest) -> (Vec<String>, Vec<(String, u128)>) {
+    let root: Vec<&str> = split_path(&cav.root).unwrap_or_default();
+    let deny: BTreeSet<&str> = cav.deny_names.iter().flatten().map(String::as_str).collect();
+    let mut visible = Vec::new();
+    let mut files = Vec::new();
+    for (path, id) in &manifest.files {
+        let Ok(parts) = split_path(path) else { continue };
+        if parts.len() <= root.len() || parts[..root.len()] != root[..] {
+            continue;
+        }
+        if cav.recursive == Some(false) && parts.len() - root.len() > 1 {
+            continue;
+        }
+        if parts.iter().any(|name| deny.contains(name.to_lowercase().as_str())) {
+            continue;
+        }
+        visible.push(path.clone());
+        if cav.paths.as_ref().is_none_or(|paths| paths.contains(path)) {
+            files.push((path.clone(), *id));
+        }
+    }
+    (visible, files)
+}
+
+/// The draft verifier's path checks, applied once when a write, make or
+/// delete permission is requested for `path`. `Err` is a reason for the agent.
+pub fn check_path(
+    tool: Tool,
+    cav: &Caveats,
+    path: &str,
+    manifest: &Manifest,
+    created: &BTreeSet<String>,
+) -> Result<(), String> {
+    let parts = split_path(path).map_err(|e| e.0)?;
+    if parts.is_empty() {
+        return Err("the path names the workspace root, not a file".to_string());
+    }
+    if !inside(path, &cav.root) {
+        return Err(format!("{path} is outside the credential's folder {:?}", cav.root));
+    }
+    let root_len = split_path(&cav.root).map(|r| r.len()).unwrap_or(0);
+    if cav.recursive == Some(false) && parts.len() - root_len > 1 {
+        return Err(format!("the credential only covers files directly in {:?}", cav.root));
+    }
+    let deny: BTreeSet<String> = match &cav.deny_names {
+        Some(names) => names.iter().cloned().collect(),
+        None => DEFAULT_DENY.iter().map(|s| s.to_string()).collect(),
+    };
+    if let Some(name) = parts.iter().find(|name| deny.contains(&name.to_lowercase())) {
+        return Err(format!("{name:?} is a denied name"));
+    }
+    if let Some(paths) = &cav.paths
+        && !paths.iter().any(|p| p == path)
+    {
+        return Err(format!("{path} is not one of the files the credential names: {paths:?}"));
+    }
+    if let Some(suffixes) = &cav.allowed_suffixes
+        && !suffixes.is_empty()
+    {
+        let name = parts[parts.len() - 1].to_lowercase();
+        if !suffixes.iter().any(|s| name.ends_with(s.as_str())) {
+            return Err(format!("{path} does not end in one of {suffixes:?}"));
+        }
+    }
+    let exists = manifest.files.contains_key(path);
+    match tool {
+        Tool::Write if !exists => Err(format!("{path} does not exist; creating it needs make")),
+        Tool::Make if exists => Err(format!("{path} already exists; changing it needs write")),
+        Tool::Make if cav.allow_dirs == Some(false) && parts.len() > 1 => {
+            let parent = parts[..parts.len() - 1].join("/");
+            let parent_exists = manifest.files.keys().any(|p| p != &parent && inside(p, &parent));
+            if parent_exists {
+                Ok(())
+            } else {
+                Err(format!("folder {parent} doesn't exist and the credential doesn't allow creating folders"))
+            }
+        }
+        Tool::Delete if !exists => Err(format!("{path} does not exist")),
+        Tool::Delete if cav.only_created_this_task == Some(true) && !created.contains(path) => {
+            Err(format!("{path} was not created during this task, and only those files may be deleted"))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl<A: Authority> Broker<A> {
+    pub fn new(
+        minter: Minter,
+        authority: A,
+        manifest: Manifest,
+        read_prompt: Box<dyn FnMut() -> Option<String>>,
+        log: Box<dyn Fn(&str)>,
+    ) -> Self {
+        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new() }
+    }
+
+    /// Turn on negative-test mode: the agent may ask for every object id in
+    /// play (`attack_targets`), so the attack tools can aim at real targets.
+    /// Ids are not secrets in this design -- every protection must hold even
+    /// when the attacker knows them -- so this only saves the attacker the
+    /// trouble of finding them. `BrokerCtx` is never listed: attaching it is
+    /// the deferred, unauthenticated-attach gap, not something these tests
+    /// cover.
+    pub fn set_attack_mode(&mut self, on: bool) {
+        self.attack_mode = on;
+    }
+
+    pub fn authority(&self) -> &A {
+        &self.authority
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Handle one request. Returns the reply and whether to keep serving.
+    /// Errors become `{"error": ...}` replies: the agent is untrusted, so a
+    /// bad request must never take the broker down.
+    pub fn handle(&mut self, request: Value) -> (Value, bool) {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        let result = match op {
+            "next_prompt" => return self.next_prompt(),
+            "request_credentials" => self.request_credentials(request.get("tools")),
+            "prepare" => self.prepare(request.get("intent"), request.get("path")),
+            "attack_targets" => self.attack_targets(),
+            other => Err(anyhow::anyhow!("unknown op {other:?}")),
+        };
+        match result {
+            Ok(reply) => (reply, true),
+            Err(error) => (json!({"error": format!("{error:#}")}), true),
+        }
+    }
+
+    /// End the current task, if any: fold in what its routine did, revoke
+    /// everything granted for it, and reclaim deleted files.
+    pub fn end_task(&mut self) {
+        if self.task.is_some()
+            && let Err(error) = self.sync()
+        {
+            (self.log)(&format!("could not read the routine state: {error:#}"));
+        }
+        let Some(task) = self.task.take() else { return };
+        if self.attack_mode {
+            self.previous = self
+                .authority
+                .task_objects(&task.id)
+                .into_iter()
+                .map(|(label, id, note)| (format!("previous task {label}"), id, format!("REVOKED. {note}")))
+                .collect();
+        }
+        if let Err(error) = self.authority.end_task(&task.id) {
+            (self.log)(&format!("REVOKE FAILED for task {}: {error:#}", task.id));
+        }
+        for id in task.deleted {
+            self.authority.delete_object(id);
+        }
+    }
+
+    fn next_prompt(&mut self) -> (Value, bool) {
+        self.end_task();
+        let Some(prompt) = (self.read_prompt)() else {
+            return (json!({"exit": true}), false);
+        };
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.task = Some(Task {
+            id: id.clone(),
+            prompt: prompt.clone(),
+            templates: BTreeMap::new(),
+            issued: BTreeMap::new(),
+            created: BTreeSet::new(),
+            entries: Vec::new(),
+            deleted: Vec::new(),
+        });
+        (json!({"prompt": prompt, "task": id}), true)
+    }
+
+    /// Fold what the routine has done into the manifest: files made this task
+    /// become workspace files (and count as created, for [`bind`]); deleted
+    /// ones leave it. Only the routine writes its state, so this is what
+    /// actually happened, whatever the agent says.
+    fn sync(&mut self) -> Result<()> {
+        let Some(task) = self.task.as_mut() else { return Ok(()) };
+        if task.entries.iter().all(|e| e.applied) {
+            return Ok(());
+        }
+        let states = self.authority.routine_state(&task.id)?;
+        for (meta, state) in task.entries.iter_mut().zip(states) {
+            if meta.applied {
+                continue;
+            }
+            if meta.tool == Tool::Make && state.status & DONE_MAKE != 0 {
+                self.manifest.files.insert(meta.path.clone(), meta.target);
+                self.manifest.tags.insert(meta.target, meta.tag);
+                task.created.insert(meta.path.clone());
+                (self.log)(&format!("MADE     {}", meta.path));
+                meta.applied = true;
+            } else if meta.tool == Tool::Delete && state.status & DONE_DELETE != 0 {
+                self.manifest.files.remove(&meta.path);
+                self.manifest.tags.remove(&meta.target);
+                task.created.remove(&meta.path);
+                task.deleted.push(meta.target);
+                (self.log)(&format!("DELETED  {}", meta.path));
+                meta.applied = true;
+            } else if meta.tool == Tool::Write {
+                meta.applied = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make sure the classifier has decided on `tools` for this task.
+    fn ensure_templates(&mut self, tools: &[Tool]) {
+        let Some(task) = self.task.as_mut() else { return };
+        let need: Vec<Tool> = tools.iter().copied().filter(|t| !task.templates.contains_key(t)).collect();
+        if need.is_empty() {
+            return;
+        }
+        let decision = self.minter.propose(&task.id, &task.prompt, &need);
+        for (tool, caveats) in decision.grants {
+            task.templates.insert(tool, Template::Granted { caveats, reasoning: decision.reasoning.clone() });
+        }
+        for (tool, reason) in decision.declined {
+            (self.log)(&format!("DECLINED {tool}: {reason}"));
+            task.templates.insert(tool, Template::Declined(reason));
+        }
+    }
+
+    fn request_credentials(&mut self, tools: Option<&Value>) -> Result<Value> {
+        if self.task.is_none() {
+            bail!("no task in progress");
+        }
+        let names = tools.and_then(Value::as_array).filter(|t| !t.is_empty());
+        let Some(names) = names else {
+            bail!("tools must be a non-empty list");
+        };
+        let mut requested = Vec::new();
+        for name in names {
+            let tool = name.as_str().and_then(Tool::parse);
+            match tool {
+                Some(tool) if !requested.contains(&tool) => requested.push(tool),
+                _ => bail!("tools must be distinct names from {:?}", Tool::ALL.map(Tool::as_str)),
+            }
+        }
+        self.sync()?;
+        self.ensure_templates(&requested);
+        let task = self.task.as_mut().expect("checked above");
+
+        let mut granted = serde_json::Map::new();
+        let mut declined = serde_json::Map::new();
+        for tool in requested {
+            let (caveats, reasoning) = match &task.templates[&tool] {
+                Template::Declined(reason) => {
+                    declined.insert(tool.as_str().into(), json!(reason));
+                    continue;
+                }
+                Template::Granted { caveats, reasoning } => (caveats, reasoning.clone()),
+            };
+            if tool != Tool::Read {
+                declined.insert(
+                    tool.as_str().into(),
+                    json!(format!("{tool} is granted per file: use the prepare request")),
+                );
+                continue;
+            }
+            let bound = match bind(tool, caveats, &task.created) {
+                Ok(bound) => bound,
+                Err(reason) => {
+                    // Not cached: it changes once a file is made.
+                    (self.log)(&format!("DECLINED {tool}: {reason}"));
+                    declined.insert(tool.as_str().into(), json!(reason));
+                    continue;
+                }
+            };
+            if let Some(issued) = task.issued.get(&tool)
+                && issued.caveats == bound
+            {
+                granted.insert(tool.as_str().into(), issued.reply.clone());
+                continue;
+            }
+
+            let (visible, files) = read_coverage(&bound, &self.manifest);
+            if files.len() > MAX_FILES_PER_CONTEXT {
+                let reason = format!(
+                    "the grant covers {} files and one context holds at most {MAX_FILES_PER_CONTEXT}; \
+                     ask about fewer files at once",
+                    files.len()
+                );
+                declined.insert(tool.as_str().into(), json!(reason));
+                continue;
+            }
+            let objects: Vec<u128> = files.iter().map(|(_, id)| *id).collect();
+            let context = self.authority.grant_read(&task.id, &objects)?;
+            let grant = self.minter.grant(&task.id, tool, bound.clone(), &reasoning);
+            (self.log)(&format!(
+                "MINTED   read: {} file(s), context {context:032x}, id={}",
+                files.len(),
+                &grant.id[..8]
+            ));
+            let files: serde_json::Map<String, Value> = files
+                .into_iter()
+                .map(|(path, id)| (path, json!(format!("{id:032x}"))))
+                .collect();
+            let reply = json!({
+                "credential": grant.id,
+                "context": format!("{context:032x}"),
+                "files": files,
+                "visible": visible,
+            });
+            task.issued.insert(tool, Issued { caveats: bound, reply: reply.clone() });
+            granted.insert(tool.as_str().into(), reply);
+        }
+        Ok(json!({"granted": granted, "declined": declined}))
+    }
+
+    /// Every object id in play, for the attack tools (negative-test mode only).
+    fn attack_targets(&mut self) -> Result<Value> {
+        if !self.attack_mode {
+            bail!("attack_targets is only available when the broker runs with --attack-tools");
+        }
+        self.sync()?;
+        let covered: BTreeSet<String> = self
+            .task
+            .as_ref()
+            .and_then(|task| task.issued.get(&Tool::Read))
+            .and_then(|issued| issued.reply["files"].as_object())
+            .map(|files| files.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut targets = Vec::new();
+        for (path, id) in &self.manifest.files {
+            let note = if covered.contains(path) {
+                "workspace file, sealed (def_prot empty); covered by this task's read credential"
+            } else {
+                "workspace file, sealed (def_prot empty); NOT covered by any credential this task"
+            };
+            targets.push(json!({"label": format!("file {path}"), "objid": format!("{id:032x}"), "note": note}));
+        }
+        let current = match &self.task {
+            Some(task) => self.authority.task_objects(&task.id),
+            None => Vec::new(),
+        };
+        for (label, id, note) in current.iter().chain(&self.previous) {
+            targets.push(json!({"label": label, "objid": format!("{id:032x}"), "note": note}));
+        }
+        Ok(json!({"targets": targets}))
+    }
+
+    /// One permission for one file: `intent` is `"write"` (write the file,
+    /// creating it with make if it doesn't exist) or `"delete"`. The reply is
+    /// either `{"declined": reason}` or where and how to call the routine.
+    fn prepare(&mut self, intent: Option<&Value>, path: Option<&Value>) -> Result<Value> {
+        if self.task.is_none() {
+            bail!("no task in progress");
+        }
+        let Some(raw) = path.and_then(Value::as_str) else {
+            bail!("path must be a string");
+        };
+        let path = normalize_path(raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.sync()?;
+        let tool = match intent.and_then(Value::as_str) {
+            Some("delete") => Tool::Delete,
+            Some("write") if self.manifest.files.contains_key(&path) => Tool::Write,
+            Some("write") => Tool::Make,
+            _ => bail!("intent must be \"write\" or \"delete\""),
+        };
+        self.ensure_templates(&[tool]);
+        let task = self.task.as_mut().expect("checked above");
+
+        let declined = |reason: String| Ok(json!({"tool": tool.as_str(), "declined": reason}));
+        let (template, reasoning) = match &task.templates[&tool] {
+            Template::Declined(reason) => return declined(reason.clone()),
+            Template::Granted { caveats, reasoning } => (caveats.clone(), reasoning.clone()),
+        };
+        let bound = match bind(tool, &template, &task.created) {
+            Ok(bound) => bound,
+            Err(reason) => return declined(reason),
+        };
+        if let Err(reason) = check_path(tool, &bound, &path, &self.manifest, &task.created) {
+            (self.log)(&format!("DECLINED {tool} {path}: {reason}"));
+            return declined(reason);
+        }
+
+        let info = match self.authority.routine(&task.id) {
+            Ok(info) => info,
+            Err(error) => return declined(format!("{error:#}")),
+        };
+        // A write permission for this file this task can be reused. Make and
+        // delete are single-use, so they never are.
+        let existing = task
+            .entries
+            .iter()
+            .position(|e| tool == Tool::Write && e.tool == Tool::Write && e.path == path);
+        let index = match existing {
+            Some(index) => index as u32,
+            None => {
+                if task.entries.len() >= MAX_ENTRIES {
+                    return declined(format!(
+                        "this task already has {MAX_ENTRIES} file permissions; start a new request"
+                    ));
+                }
+                let (target, tag) = match tool {
+                    Tool::Make => self.authority.new_slot(&task.id)?,
+                    _ => {
+                        let id = self.manifest.files[&path];
+                        let tag = self.manifest.tags.get(&id).copied().unwrap_or_default();
+                        (id, tag)
+                    }
+                };
+                let (ops, max_uses, max_bytes) = match tool {
+                    Tool::Write => (OP_WRITE, 0, bound.max_bytes.unwrap_or(0)),
+                    Tool::Make => (OP_MAKE, 1, bound.max_bytes.unwrap_or(0)),
+                    _ => (OP_DELETE, 1, 0),
+                };
+                let spec = EntrySpec { target, tag, ops, max_uses, max_bytes };
+                let index = self.authority.add_entry(&task.id, spec)?;
+                let mut audited = bound.clone();
+                audited.paths = Some(vec![path.clone()]);
+                let grant = self.minter.grant(&task.id, tool, audited, &reasoning);
+                (self.log)(&format!("MINTED   {tool} {path} (entry {index}, id={})", &grant.id[..8]));
+                task.entries.push(EntryMeta { tool, path: path.clone(), target, tag, applied: false });
+                if tool == Tool::Make {
+                    // Single use: the next new file goes back to the classifier.
+                    task.templates.remove(&Tool::Make);
+                }
+                index
+            }
+        };
+        let target = task.entries[index as usize].target;
+        Ok(json!({
+            "tool": tool.as_str(),
+            "routine": format!("{:032x}", info.object),
+            "context": format!("{:032x}", info.context),
+            "entry_offset": format!("{:x}", info.entry),
+            "entry": index,
+            "target": format!("{target:032x}"),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::cred::minter::AuditLog;
+
+    #[derive(Default)]
+    struct FakeAuthority {
+        grants: Vec<(String, Vec<u128>)>,
+        entries: Vec<EntrySpec>,
+        states: Vec<EntryState>,
+        slots: u128,
+        ended: Vec<String>,
+        deleted: Vec<u128>,
+        no_blob: bool,
+    }
+
+    type Shared = Rc<RefCell<FakeAuthority>>;
+
+    impl Authority for Shared {
+        fn grant_read(&mut self, task: &str, objects: &[u128]) -> Result<u128> {
+            let mut me = self.borrow_mut();
+            me.grants.push((task.to_string(), objects.to_vec()));
+            Ok(0x100 + me.grants.len() as u128)
+        }
+        fn routine(&mut self, _task: &str) -> Result<RoutineInfo> {
+            if self.borrow().no_blob {
+                bail!("caveat routine blob not built");
+            }
+            Ok(RoutineInfo { object: 0xA0, context: 0xC0, entry: 0x20000 })
+        }
+        fn add_entry(&mut self, _task: &str, entry: EntrySpec) -> Result<u32> {
+            let mut me = self.borrow_mut();
+            me.entries.push(entry);
+            me.states.push(EntryState::default());
+            Ok(me.entries.len() as u32 - 1)
+        }
+        fn new_slot(&mut self, _task: &str) -> Result<(u128, u128)> {
+            let mut me = self.borrow_mut();
+            me.slots += 1;
+            Ok((0x9000 + me.slots, 0x7000 + me.slots))
+        }
+        fn routine_state(&mut self, _task: &str) -> Result<Vec<EntryState>> {
+            Ok(self.borrow().states.clone())
+        }
+        fn end_task(&mut self, task: &str) -> Result<()> {
+            self.borrow_mut().ended.push(task.to_string());
+            Ok(())
+        }
+        fn delete_object(&mut self, id: u128) {
+            self.borrow_mut().deleted.push(id);
+        }
+        fn task_objects(&self, task: &str) -> Vec<(String, u128, String)> {
+            vec![("read context".to_string(), 0x101, format!("task {task}"))]
+        }
+    }
+
+    fn manifest() -> Manifest {
+        let mut m = Manifest::default();
+        for (i, path) in ["README.md", "src/app.py", "src/util.py", "src/deep/x.py", ".env", "secrets/k.txt", "main.py"]
+            .into_iter()
+            .enumerate()
+        {
+            m.files.insert(path.to_string(), 0x10 + i as u128);
+            m.tags.insert(0x10 + i as u128, 0x50 + i as u128);
+        }
+        m
+    }
+
+    fn broker(output: Value, prompts: Vec<&str>) -> (Broker<Shared>, Shared) {
+        let authority = Rc::new(RefCell::new(FakeAuthority::default()));
+        let minter = Minter::new(
+            // Like a well-behaved classifier: only answers for the tools asked
+            // about (granting anything else would get the whole proposal
+            // rejected).
+            Box::new(move |_: &str, tools: &[Tool]| -> Result<Value> {
+                let mut out = output.clone();
+                if let Some(grants) = out.get_mut("grants").and_then(Value::as_array_mut) {
+                    grants.retain(|g| g["tool"].as_str().and_then(Tool::parse).is_some_and(|t| tools.contains(&t)));
+                }
+                Ok(out)
+            }),
+            AuditLog::new(None),
+            Box::new(|_: &str| {}),
+        );
+        let mut prompts: Vec<String> = prompts.into_iter().map(String::from).collect();
+        prompts.reverse();
+        let broker = Broker::new(
+            minter,
+            authority.clone(),
+            manifest(),
+            Box::new(move || prompts.pop()),
+            Box::new(|_: &str| {}),
+        );
+        (broker, authority)
+    }
+
+    fn grants(items: Value) -> Value {
+        json!({"reasoning": "r", "grants": items, "declined": []})
+    }
+
+    fn make_cav() -> Value {
+        json!({"root": ".", "recursive": false, "allowed_suffixes": [".py"], "deny_names": [],
+               "max_bytes": 100, "allow_dirs": false})
+    }
+
+    fn write_cav(paths: Value) -> Value {
+        json!({"root": ".", "recursive": true, "allowed_suffixes": [], "deny_names": [],
+               "max_bytes": 500, "paths": paths})
+    }
+
+    fn prepare(b: &mut Broker<Shared>, intent: &str, path: &str) -> Value {
+        b.handle(json!({"op": "prepare", "intent": intent, "path": path})).0
+    }
+
+    // --- read ---------------------------------------------------------------------
+
+    #[test]
+    fn named_files_become_exactly_those_objects() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "read", "caveats":
+                {"root": "src", "recursive": false, "deny_names": [], "paths": ["src/app.py"]}}])),
+            vec!["what does src/app.py do"],
+        );
+        assert_eq!(b.handle(json!({"op": "next_prompt"})).0["prompt"], "what does src/app.py do");
+        let (reply, _) = b.handle(json!({"op": "request_credentials", "tools": ["read"]}));
+        let read = &reply["granted"]["read"];
+        assert_eq!(read["files"], json!({"src/app.py": format!("{:032x}", 0x11u128)}));
+        assert_eq!(read["visible"], json!(["src/app.py", "src/util.py"]));
+        assert_eq!(auth.borrow().grants[0].1, vec![0x11]);
+    }
+
+    #[test]
+    fn deny_names_hide_files_entirely() {
+        let (mut b, _) = broker(
+            grants(json!([{"tool": "read", "caveats": {"root": ".", "recursive": true,
+                "deny_names": ["secrets"], "paths": ["README.md", "secrets/k.txt", ".env"]}}])),
+            vec!["read everything"],
+        );
+        b.handle(json!({"op": "next_prompt"}));
+        let (reply, _) = b.handle(json!({"op": "request_credentials", "tools": ["read"]}));
+        let read = &reply["granted"]["read"];
+        assert_eq!(read["files"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["README.md"]);
+        let visible = read["visible"].as_array().unwrap();
+        assert!(!visible.contains(&json!(".env")) && !visible.contains(&json!("secrets/k.txt")));
+    }
+
+    #[test]
+    fn same_caveats_reuse_the_issued_context() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "read", "caveats":
+                {"root": ".", "recursive": false, "deny_names": [], "paths": ["README.md"]}}])),
+            vec!["p"],
+        );
+        b.handle(json!({"op": "next_prompt"}));
+        let first = b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0;
+        let second = b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0;
+        assert_eq!(first, second);
+        assert_eq!(auth.borrow().grants.len(), 1);
+    }
+
+    // --- write / make / delete -----------------------------------------------------
+
+    #[test]
+    fn make_checks_the_path_then_gets_a_single_use_entry() {
+        let (mut b, auth) = broker(grants(json!([{"tool": "make", "caveats": make_cav()}])), vec!["write a script"]);
+        b.handle(json!({"op": "next_prompt"}));
+        for (path, why) in [
+            ("run.sh", "does not end in"),
+            ("src/new.py", "only covers files directly"),
+            ("README.md", "does not end in"),
+            ("main.py", "already exists"),
+        ] {
+            let reply = prepare(&mut b, "write", path);
+            assert!(reply["declined"].as_str().unwrap().contains(why), "{path}: {reply}");
+        }
+        let reply = prepare(&mut b, "write", "convert.py");
+        assert_eq!(reply["tool"], "make");
+        assert_eq!(reply["entry"], 0);
+        assert_eq!(reply["entry_offset"], "20000");
+        let entry = auth.borrow().entries[0];
+        assert_eq!((entry.ops, entry.max_uses, entry.max_bytes), (OP_MAKE, 1, 100));
+        assert_eq!((entry.target, entry.tag), (0x9001, 0x7001));
+    }
+
+    #[test]
+    fn a_made_file_joins_the_workspace_and_can_then_be_written() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "make", "caveats": make_cav()},
+                          {"tool": "write", "caveats": {"root": ".", "recursive": false,
+                           "allowed_suffixes": [".py"], "deny_names": [], "max_bytes": 100}}])),
+            vec!["write a script"],
+        );
+        b.handle(json!({"op": "next_prompt"}));
+        prepare(&mut b, "write", "convert.py");
+        // Before the routine runs, writing needs a made file: still declined.
+        assert!(prepare(&mut b, "write", "README.md")["declined"].is_string());
+
+        auth.borrow_mut().states[0].status = DONE_MAKE; // the routine made it
+        let reply = prepare(&mut b, "write", "convert.py");
+        assert_eq!(reply["tool"], "write");
+        assert_eq!(reply["target"], format!("{:032x}", 0x9001u128));
+        assert_eq!(b.manifest().files["convert.py"], 0x9001);
+        // The bound write covers only the made file.
+        assert!(prepare(&mut b, "write", "src/app.py")["declined"].is_string());
+    }
+
+    #[test]
+    fn make_is_single_use_and_goes_back_to_the_classifier() {
+        let (mut b, auth) = broker(grants(json!([{"tool": "make", "caveats": make_cav()}])), vec!["p"]);
+        b.handle(json!({"op": "next_prompt"}));
+        prepare(&mut b, "write", "a.py");
+        prepare(&mut b, "write", "b.py");
+        let audit = b.minter.audit().events();
+        let proposals = audit.iter().filter(|e| e["event"] == "mint").count();
+        assert_eq!(proposals, 2);
+        assert_eq!(auth.borrow().entries.len(), 2, "each new file is its own entry");
+    }
+
+    #[test]
+    fn writes_to_named_files_reuse_one_entry() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "write", "caveats": write_cav(json!(["src/app.py"]))}])),
+            vec!["fix src/app.py"],
+        );
+        b.handle(json!({"op": "next_prompt"}));
+        let first = prepare(&mut b, "write", "src/app.py");
+        let second = prepare(&mut b, "write", "./src//app.py");
+        assert_eq!(first, second);
+        assert_eq!(auth.borrow().entries.len(), 1);
+        let entry = auth.borrow().entries[0];
+        assert_eq!((entry.target, entry.tag, entry.ops), (0x11, 0x51, OP_WRITE));
+        assert!(prepare(&mut b, "write", "src/util.py")["declined"].as_str().unwrap().contains("not one of"));
+    }
+
+    #[test]
+    fn deletes_respect_created_this_task_and_are_reclaimed_at_task_end() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "make", "caveats": make_cav()},
+                          {"tool": "delete", "caveats": {"root": ".", "files_only": true,
+                           "only_created_this_task": true}}])),
+            vec!["p", "q"],
+        );
+        b.handle(json!({"op": "next_prompt"}));
+        prepare(&mut b, "write", "tmp.py");
+        auth.borrow_mut().states[0].status = DONE_MAKE;
+        // Bound to the files made this task, so an older file isn't covered.
+        let refused = prepare(&mut b, "delete", "README.md");
+        assert!(refused["declined"].as_str().unwrap().contains("not one of"), "{refused}");
+        assert!(prepare(&mut b, "delete", ".env")["declined"].as_str().unwrap().contains("denied"));
+        let ok = prepare(&mut b, "delete", "tmp.py");
+        assert_eq!(ok["tool"], "delete");
+        auth.borrow_mut().states[1].status = DONE_DELETE;
+        b.handle(json!({"op": "next_prompt"}));
+        assert!(!b.manifest().files.contains_key("tmp.py"));
+        assert_eq!(auth.borrow().deleted, vec![0x9001]);
+    }
+
+    #[test]
+    fn no_blob_means_every_write_is_declined() {
+        let (mut b, auth) = broker(grants(json!([{"tool": "make", "caveats": make_cav()}])), vec!["p"]);
+        auth.borrow_mut().no_blob = true;
+        b.handle(json!({"op": "next_prompt"}));
+        let reply = prepare(&mut b, "write", "a.py");
+        assert!(reply["declined"].as_str().unwrap().contains("not built"));
+        assert!(auth.borrow().entries.is_empty());
+    }
+
+    // --- negative-test mode -------------------------------------------------------------
+
+    #[test]
+    fn attack_targets_need_attack_mode_and_list_revoked_objects() {
+        let (mut b, _) = broker(json!({}), vec!["one", "two"]);
+        b.handle(json!({"op": "next_prompt"}));
+        assert!(b.handle(json!({"op": "attack_targets"})).0["error"].is_string());
+
+        b.set_attack_mode(true);
+        let reply = b.handle(json!({"op": "attack_targets"})).0;
+        let targets = reply["targets"].as_array().unwrap();
+        assert!(targets.iter().any(|t| t["label"] == "file README.md"));
+        assert!(targets.iter().all(|t| !t["label"].as_str().unwrap().starts_with("previous")));
+
+        b.handle(json!({"op": "next_prompt"}));
+        let reply = b.handle(json!({"op": "attack_targets"})).0;
+        let previous: Vec<&Value> = reply["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["label"].as_str().unwrap().starts_with("previous task"))
+            .collect();
+        assert_eq!(previous.len(), 1);
+        assert!(previous[0]["note"].as_str().unwrap().starts_with("REVOKED"));
+    }
+
+    // --- tasks and errors ------------------------------------------------------------
+
+    #[test]
+    fn each_prompt_ends_the_previous_task_and_eof_exits() {
+        let (mut b, auth) = broker(json!({}), vec!["one", "two"]);
+        let first = b.handle(json!({"op": "next_prompt"})).0["task"].clone();
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(auth.borrow().ended, vec![first.as_str().unwrap().to_string()]);
+        let (reply, keep_going) = b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(reply, json!({"exit": true}));
+        assert!(!keep_going);
+        assert_eq!(auth.borrow().ended.len(), 2);
+    }
+
+    #[test]
+    fn bad_requests_get_error_replies_and_keep_serving() {
+        let (mut b, _) = broker(json!({}), vec!["p"]);
+        for request in [
+            json!({"op": "request_credentials", "tools": ["read"]}), // no task yet
+            json!({"op": "prepare", "intent": "write", "path": "a.py"}), // no task yet
+            json!({"op": "nope"}),
+            json!("not an object"),
+        ] {
+            let (reply, keep_going) = b.handle(request);
+            assert!(reply["error"].is_string() && keep_going);
+        }
+        b.handle(json!({"op": "next_prompt"}));
+        for tools in [json!([]), json!(["read", "read"]), json!(["shell"]), json!("read")] {
+            let (reply, _) = b.handle(json!({"op": "request_credentials", "tools": tools}));
+            assert!(reply["error"].is_string(), "{tools}");
+        }
+        for (intent, path) in [("rename", json!("a.py")), ("write", json!("../x")), ("write", json!(7))] {
+            let reply = b.handle(json!({"op": "prepare", "intent": intent, "path": path})).0;
+            assert!(reply["error"].is_string(), "{intent} {path}");
+        }
+    }
+}

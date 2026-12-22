@@ -592,16 +592,11 @@ mod smoke_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The signing tool is advertised as `sign` (the old `encrypt` name is
-    /// gone from both the catalogue and dispatch), takes only `message`, and
-    /// -- with no key object configured, as in this test process -- refuses
-    /// at validation with the operator-facing hint rather than reaching the
-    /// routine. Validation failing means `tool_sign` (and so the `[ledger]`
-    /// line, which is only written once the routine is actually attempted)
-    /// never runs; nothing here maps a Twizzler object.
+    /// The Ed25519 `sign` tool was removed along with its routine; the name
+    /// must be neither advertised nor reachable.
     #[test]
-    fn sign_is_advertised_and_refuses_without_a_key_object() {
-        let dir = tempdir("sign");
+    fn sign_tool_is_gone() {
+        let dir = tempdir("sign-gone");
         let mut agent = build_agent(
             &dir,
             vec![
@@ -609,37 +604,14 @@ mod smoke_tests {
                 "<final>done</final>".to_string(),
             ],
         );
-        let prefix = agent.build_prefix();
-        assert!(prefix.contains("- sign(message: str)"), "{prefix}");
-        assert!(prefix.contains("Ed25519"), "{prefix}");
-        assert!(!prefix.contains("encrypt("), "{prefix}");
-        assert!(!prefix.contains("XOR"), "{prefix}");
-        assert!(agent.tool_specs().iter().any(|spec| spec.name == "sign"));
-        assert!(agent.tool_specs().iter().all(|spec| spec.name != "encrypt"));
-
+        assert!(agent.tool_specs().iter().all(|spec| spec.name != "sign"));
         let _ = agent.ask("sign this").unwrap();
-        let refused = agent
+        let unreachable = agent
             .session
             .history
             .iter()
-            .any(|item| item.content.contains("no key object configured"));
-        assert!(refused, "expected sign to be refused at validation with no --key-object");
-
-        // And the old name is not merely unadvertised but unreachable.
-        let mut agent2 = build_agent(
-            &dir,
-            vec![
-                r#"<tool>{"name":"encrypt","args":{"message":"attack at dawn"}}</tool>"#.to_string(),
-                "<final>done</final>".to_string(),
-            ],
-        );
-        let _ = agent2.ask("encrypt this").unwrap();
-        let unreachable = agent2
-            .session
-            .history
-            .iter()
-            .any(|item| item.content.contains("unknown tool 'encrypt'"));
-        assert!(unreachable, "expected the old encrypt name to be an unknown tool");
+            .any(|item| item.content.contains("unknown tool 'sign'"));
+        assert!(unreachable, "expected sign to be an unknown tool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

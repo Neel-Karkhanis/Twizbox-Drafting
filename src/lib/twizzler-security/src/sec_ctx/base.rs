@@ -5,8 +5,11 @@ use twizzler_abi::object::{ObjID, Protections, NULLPAGE_SIZE};
 
 /// completely arbitrary amount of mask entries in a security context
 pub const MASKS_MAX: usize = 16;
-/// completely arbitrary amount of capabilites and delegations in a security context
-pub const SEC_CTX_MAP_LEN: usize = 16;
+/// Number of distinct target objects a security context can hold capabilities for. Must be a
+/// power of two (heapless `FnvIndexMap`). Raised from 16 so one per-task context can cover every
+/// file a credential names; changing it changes the `SecCtxBase` layout, so context objects
+/// created with a different value can't be read.
+pub const SEC_CTX_MAP_LEN: usize = 64;
 /// arbitrary number of map items per target object
 pub const MAP_ITEMS_PER_OBJ: usize = 16;
 
@@ -66,6 +69,12 @@ bitflags::bitflags! {
         /// Makes this `SecCtx` gated: it cannot be entered by an explicit switch, only by a
         /// fault on an execute access that passes a capability's gate check.
         const GATED = 2;
+        /// Marks this `SecCtx` as revoked. Set by whoever can write the context object (the
+        /// credential broker, at the end of a task); the kernel reads it live. A revoked context
+        /// grants nothing beyond default protections, can't be attached to or switched into, and
+        /// is never picked up by the fault-time search. `sys_sctx_revoke` then makes it immediate
+        /// by detaching it from every thread and unmapping what was mapped through it.
+        const REVOKED = 4;
     }
 }
 

@@ -497,6 +497,26 @@ pub fn lookup_thread_repr(id: ObjID) -> Option<ThreadRef> {
     ALL_THREADS_REPR.lock().get(&id).cloned()
 }
 
+/// A snapshot of every live thread. The list is copied out under the spinlock without
+/// allocating there: the vector is sized first with the lock released, and the copy is retried
+/// if threads were added in between.
+pub fn all_threads() -> Vec<ThreadRef> {
+    let mut slack = 16;
+    loop {
+        let len = ALL_THREADS.lock().len();
+        let mut threads = Vec::with_capacity(len + slack);
+        {
+            let all = ALL_THREADS.lock();
+            if all.len() <= threads.capacity() {
+                // Within capacity: cloning Arcs and pushing does not allocate.
+                threads.extend(all.values().cloned());
+                return threads;
+            }
+        }
+        slack *= 2;
+    }
+}
+
 pub fn schedule_new_thread(thread: Thread) -> ThreadRef {
     thread.set_state(ExecutionState::Running);
     let thread = Arc::new(thread);

@@ -1,0 +1,267 @@
+//! twizbox-broker: the trusted half of Twizbox.
+//!
+//! The program the user runs. It owns the terminal, the classifier and the
+//! workspace signing key; the agent runs as a child compartment
+//! (`twizbox --broker <channel>`) with no terminal input and no keys, and gets
+//! every file it may touch as a kernel-checked capability. See `twizbox::cred`.
+//!
+//! Startup order matters:
+//!
+//! 1. Create the channel and load the agent compartment. The agent's first
+//!    thread is spawned on this thread and the kernel copies this thread's
+//!    attached security contexts into it, so this happens before `BrokerCtx`
+//!    exists -- otherwise the agent would start out attached to the broker's
+//!    own authority.
+//! 2. Create the authority (signing key, sealed verifying key, `BrokerCtx`).
+//! 3. Import the workspace into sealed objects.
+//! 4. Serve the agent's requests until the user exits.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use clap::Parser;
+use monitor_api::{CompartmentFlags, CompartmentLoader, NewCompartmentFlags};
+use twizbox::cred::authority::TwizzlerAuthority;
+use twizbox::cred::broker::{Broker, Manifest};
+use twizbox::cred::channel::BrokerEnd;
+use twizbox::cred::classifier::Classifier;
+use twizbox::cred::minter::{AuditLog, Minter};
+use twizbox::cred::workspace::collect_files;
+use twizbox::model::{ModelClient, OllamaModelClient, OpenRouterModelClient};
+
+// Same optional local defaults the agent embeds (`decent-twizbox/local/`,
+// gitignored, created empty by that crate's build.rs, which runs first since
+// this crate depends on it).
+const EMBEDDED_OPENROUTER_KEY: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../decent-twizbox/local/openrouter_api_key.txt"
+));
+const EMBEDDED_DEFAULT_MODEL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../decent-twizbox/local/default_model.txt"
+));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Provider {
+    Ollama,
+    Openrouter,
+}
+
+impl Provider {
+    fn as_str(self) -> &'static str {
+        match self {
+            Provider::Ollama => "ollama",
+            Provider::Openrouter => "openrouter",
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(version, about = "Twizbox credential broker: runs the agent with kernel-enforced, per-task credentials.")]
+struct Args {
+    #[arg(long, default_value = ".", help = "Directory to import as the agent's workspace (each file becomes a sealed object).")]
+    cwd: PathBuf,
+
+    #[arg(long, default_value = "/initrd/twizbox", help = "The agent binary to run as a child compartment.")]
+    agent_binary: String,
+
+    #[arg(long, value_enum, default_value_t = Provider::Openrouter, help = "Model backend, for both the agent and the classifier.")]
+    provider: Provider,
+
+    #[arg(long, help = "Agent model. Defaults to local/default_model.txt, then a provider fallback.")]
+    model: Option<String>,
+
+    #[arg(long, help = "Classifier model. Defaults to the agent model.")]
+    classifier_model: Option<String>,
+
+    #[arg(long, default_value = "http://127.0.0.1:11434", help = "Ollama server URL.")]
+    host: String,
+
+    #[arg(long, default_value = "https://openrouter.ai/api/v1", help = "OpenRouter API base URL.")]
+    openrouter_base_url: String,
+
+    #[arg(long, help = "OpenRouter API key. Falls back to OPENROUTER_API_KEY, then local/openrouter_api_key.txt.")]
+    api_key: Option<String>,
+
+    #[arg(long, default_value_t = 300, help = "Model request timeout in seconds.")]
+    timeout: u64,
+
+    #[arg(long, default_value_t = 3600, help = "Lifetime of each capability in seconds (0: no expiry). Every capability is revoked when its task ends regardless.")]
+    cap_ttl: u64,
+
+    #[arg(long, help = "Audit log (JSON lines). Defaults to <cwd>/.twizbox/audit.jsonl.")]
+    audit_log: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 20, help = "Passed to the agent: maximum tool/model iterations per request.")]
+    max_steps: usize,
+
+    #[arg(long, help = "Passed to the agent: register the compromised-agent attack tools.")]
+    attack_tools: bool,
+}
+
+fn log(message: &str) {
+    println!("[broker] {message}");
+}
+
+fn embedded_api_key() -> Option<&'static str> {
+    let key = std::str::from_utf8(EMBEDDED_OPENROUTER_KEY).ok()?.trim();
+    (!key.is_empty()).then_some(key)
+}
+
+fn agent_model(args: &Args) -> String {
+    args.model
+        .clone()
+        .or_else(|| {
+            let model = EMBEDDED_DEFAULT_MODEL.trim();
+            (!model.is_empty()).then(|| model.to_string())
+        })
+        .unwrap_or_else(|| match args.provider {
+            Provider::Ollama => "qwen3.5:4b".to_string(),
+            Provider::Openrouter => "openrouter/auto".to_string(),
+        })
+}
+
+fn api_key(args: &Args) -> Option<String> {
+    args.api_key
+        .clone()
+        .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
+        .or_else(|| embedded_api_key().map(str::to_string))
+}
+
+/// The classifier's model client. It runs with deterministic sampling: its
+/// output is a security decision, not prose.
+fn classifier_client(args: &Args) -> Result<Arc<dyn ModelClient>> {
+    let model = args.classifier_model.clone().unwrap_or_else(|| agent_model(args));
+    Ok(match args.provider {
+        Provider::Ollama => Arc::new(OllamaModelClient::new(model, args.host.clone(), 0.0, 1.0, args.timeout)),
+        Provider::Openrouter => Arc::new(OpenRouterModelClient::new(
+            model,
+            args.openrouter_base_url.clone(),
+            api_key(args).context("OpenRouter requires an API key: pass --api-key, set OPENROUTER_API_KEY, or fill local/openrouter_api_key.txt")?,
+            0.0,
+            1.0,
+            args.timeout,
+            false,
+        )),
+    })
+}
+
+/// The agent's command line. `argv[0]` first, as the loader expects.
+fn agent_argv(args: &Args, channel: &str) -> Vec<String> {
+    let mut argv = vec![
+        "twizbox".to_string(),
+        "--broker".to_string(),
+        channel.to_string(),
+        "--provider".to_string(),
+        args.provider.as_str().to_string(),
+        "--model".to_string(),
+        agent_model(args),
+        "--host".to_string(),
+        args.host.clone(),
+        "--openrouter-base-url".to_string(),
+        args.openrouter_base_url.clone(),
+        "--timeout".to_string(),
+        args.timeout.to_string(),
+        "--max-steps".to_string(),
+        args.max_steps.to_string(),
+    ];
+    if let Some(key) = api_key(args) {
+        argv.push("--api-key".to_string());
+        argv.push(key);
+    }
+    if args.attack_tools {
+        argv.push("--attack-tools".to_string());
+    }
+    argv
+}
+
+/// One prompt from the terminal; `None` on EOF or `exit`/`quit`.
+fn read_prompt() -> Option<String> {
+    let stdin = std::io::stdin();
+    loop {
+        print!("\ntwizbox> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let line = line.trim();
+        if matches!(line, "exit" | "quit" | "/exit" | "/quit") {
+            return None;
+        }
+        if !line.is_empty() {
+            return Some(line.to_string());
+        }
+    }
+}
+
+fn import_workspace(authority: &mut TwizzlerAuthority, root: &Path) -> Result<Manifest> {
+    let (files, skipped) = collect_files(root).with_context(|| format!("failed to read {}", root.display()))?;
+    let mut manifest = Manifest::default();
+    for file in &files {
+        let (id, tag) = authority
+            .import_file(file)
+            .with_context(|| format!("failed to import {}", file.path))?;
+        manifest.files.insert(file.path.clone(), id.raw());
+        manifest.tags.insert(id.raw(), tag);
+    }
+    log(&format!("imported {} file(s) from {} into sealed objects", files.len(), root.display()));
+    for path in skipped {
+        log(&format!("skipped {path}: larger than the per-file limit"));
+    }
+    Ok(manifest)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    // 1. Channel and agent, before any broker authority exists (see the
+    //    module docs).
+    let channel = BrokerEnd::create()?;
+    let agent_id = twizzler_rt_abi::fd::twz_rt_resolve_name(Default::default(), &args.agent_binary)
+        .map_err(|error| anyhow!("failed to find the agent binary {}: {error:?}", args.agent_binary))?;
+    let mut loader = CompartmentLoader::new("twizbox-agent", "twizbox", agent_id, NewCompartmentFlags::empty());
+    loader.args(agent_argv(&args, &channel.ids().to_arg()));
+    let agent = loader
+        .load()
+        .map_err(|error| anyhow!("failed to start the agent compartment: {error:?}"))?;
+
+    // 2-3. Authority and workspace.
+    let mut authority = TwizzlerAuthority::new(args.cap_ttl)?;
+    log(&format!("verifying key {:032x}", authority.verifying_key().raw()));
+    let manifest = import_workspace(&mut authority, &args.cwd)?;
+
+    let audit_path = args.audit_log.clone().unwrap_or_else(|| args.cwd.join(".twizbox").join("audit.jsonl"));
+    if let Some(parent) = audit_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let minter = Minter::new(
+        Box::new(Classifier::new(classifier_client(&args)?)),
+        AuditLog::new(Some(audit_path.clone())),
+        Box::new(|message: &str| log(&format!("WARNING  {message}"))),
+    );
+    log(&format!("audit log {}", audit_path.display()));
+    if twizbox::cred::routine::blob().is_none() {
+        log("caveat routine blob not built: the agent can read, but every write will be declined              (see src/bin/decent-twizbox/caveat-routine/README.md)");
+    }
+    log("type a request; 'exit' to quit");
+
+    // 4. Serve until the user exits; every task is revoked as it ends.
+    let mut broker = Broker::new(minter, authority, manifest, Box::new(read_prompt), Box::new(log));
+    if args.attack_tools {
+        broker.set_attack_mode(true);
+        log("NEGATIVE-TEST MODE: the agent can ask for every object id in play (see NEGATIVE_TESTS.md)");
+    }
+    let served = channel.serve(|request| broker.handle(request));
+    broker.end_task();
+    served?;
+
+    let mut flags = agent.info().flags;
+    while !flags.contains(CompartmentFlags::EXITED) {
+        flags = agent.wait(flags);
+    }
+    Ok(())
+}

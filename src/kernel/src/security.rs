@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use log::{error, trace};
 use twizzler_abi::{
@@ -18,8 +18,10 @@ use crate::{
     mutex::Mutex,
     obj::{LookupFlags, LookupResult, lookup_object},
     once::Once,
+    processor::sched::all_threads,
     spinlock::Spinlock,
     thread::current_memory_context,
+    time::wall_clock_nanos,
 };
 
 #[derive(Clone)]
@@ -39,7 +41,24 @@ pub struct SecCtxMgr {
 /// A single security context.
 pub struct SecurityContext {
     kobj: Option<KernelObject<SecCtxBase>>,
-    cache: Mutex<BTreeMap<ObjID, PermsInfo>>,
+    cache: Mutex<BTreeMap<ObjID, CachedPerms>>,
+}
+
+/// A cached lookup result, plus when it stops being valid: the earliest expiry
+/// (`twizzler_security::Revoc`) among the capabilities that contributed to it.
+#[derive(Clone, Copy)]
+struct CachedPerms {
+    perms: PermsInfo,
+    expires: Option<u128>,
+}
+
+impl CachedPerms {
+    fn is_valid(&self) -> bool {
+        match self.expires {
+            None => true,
+            Some(expiry) => wall_clock_nanos().is_some_and(|now| now < expiry),
+        }
+    }
 }
 
 impl core::fmt::Debug for SecurityContext {
@@ -76,6 +95,19 @@ impl SecurityContext {
         Some(base.flags.clone())
     }
 
+    /// Whether the context object carries `SecCtxFlags::REVOKED`. Read live from the object, so
+    /// it takes effect as soon as the flag is written, and survives this `SecurityContext` being
+    /// dropped and recreated.
+    pub fn is_revoked(&self) -> bool {
+        self.flags()
+            .is_some_and(|flags| flags.contains(SecCtxFlags::REVOKED))
+    }
+
+    /// Drop every cached lookup result.
+    pub fn clear_cache(&self) {
+        self.cache.lock().clear();
+    }
+
     /// Lookup the permission info for an object, and maybe cache it.
     ///
     /// `gate_off` is `Some` only when a GATED context is being evaluated for an execute access
@@ -88,12 +120,7 @@ impl SecurityContext {
         default_prots: Protections,
         gate_off: Option<u64>,
     ) -> PermsInfo {
-        // check the cache to see if we already have something
-        if gate_off.is_none()
-            && let Some(cache_entry) = self.cache.lock().get(&_id)
-        {
-            return *cache_entry;
-        }
+        let flags = self.flags();
 
         // by default granted permissions are going to be the most restrictive
         let mut granted_perms =
@@ -102,13 +129,27 @@ impl SecurityContext {
         // a gated context is entered only through a capability's gate, so ambient execute access
         // never applies to it -- otherwise a thread would linger in it on any executable mapping
         // the object's own default protections already allow.
-        let default_prots = match self.flags() {
+        let default_prots = match flags {
             Some(flags) if flags.contains(SecCtxFlags::GATED) => default_prots & !Protections::EXEC,
             _ => default_prots,
         };
 
         // add default perms here
         granted_perms.provide = granted_perms.provide | default_prots;
+
+        // a revoked context's capabilities grant nothing. Checked before the cache, and never
+        // cached, so revocation takes effect on the very next lookup.
+        if flags.is_some_and(|flags| flags.contains(SecCtxFlags::REVOKED)) {
+            return granted_perms;
+        }
+
+        // check the cache to see if we already have something still valid
+        if gate_off.is_none()
+            && let Some(cache_entry) = self.cache.lock().get(&_id)
+            && cache_entry.is_valid()
+        {
+            return cache_entry.perms;
+        }
 
         let Some(ref obj) = self.kobj else {
             // if there is no object underneath the kobj, return nothing;
@@ -140,6 +181,14 @@ impl SecurityContext {
                 return granted_perms;
             };
 
+            // Only trust `kuid` if it is the one the object's ID was derived from. Otherwise
+            // anyone able to write the object's metadata could point `kuid` at a verifying key
+            // they hold, and every capability they signed with it would verify.
+            if !target_obj.meta_matches_id(&meta) {
+                granted_perms.provide &= base.global_mask;
+                return granted_perms;
+            }
+
             match lookup_object(meta.kuid, LookupFlags::empty()) {
                 LookupResult::Found(v_obj) => {
                     let k_ctx = kernel_context();
@@ -163,6 +212,14 @@ impl SecurityContext {
 
         let v_key = v_obj.base();
 
+        // Wall-clock time for capability expiry. `None` (no wall clock) fails closed: a
+        // capability that carries an expiry grants nothing then.
+        let now = wall_clock_nanos();
+        // Earliest expiry among the capabilities that granted something, so the cached result
+        // stops being used once any of them expires.
+        let mut expires: Option<u128> = None;
+        let self_id = self.id();
+
         for entry in results {
             match entry.item_type {
                 CtxMapItemType::Del => {
@@ -178,10 +235,20 @@ impl SecurityContext {
                         return granted_perms;
                     };
 
-                    if cap.verify_sig(v_key).is_ok()
+                    // Cheap checks first, the signature last:
+                    // - accessor: a capability only works in the context it was minted for, so
+                    //   copying a valid one into some other context grants nothing;
+                    // - revocation: an expired capability grants nothing;
+                    // - gate: for an execute entry into a gated context, the offset must pass.
+                    if cap.accessor == self_id
+                        && cap.revocation.is_valid_at(now)
                         && gate_off.map_or(true, |off| cap.check_gate(off).is_ok())
+                        && cap.verify_sig(v_key).is_ok()
                     {
                         granted_perms.provide |= cap.protections;
+                        if let Some(expiry) = cap.revocation.expires_at() {
+                            expires = Some(expires.map_or(expiry, |e| e.min(expiry)));
+                        }
                     };
                 }
             }
@@ -193,7 +260,13 @@ impl SecurityContext {
             // final perms are granted_perms & global_mask
             granted_perms.provide &= base.global_mask;
             if gate_off.is_none() {
-                self.cache.lock().insert(_id, granted_perms.clone());
+                self.cache.lock().insert(
+                    _id,
+                    CachedPerms {
+                        perms: granted_perms,
+                        expires,
+                    },
+                );
             }
             return granted_perms;
         };
@@ -203,7 +276,13 @@ impl SecurityContext {
         granted_perms.provide =
             granted_perms.provide & mask.permmask & (base.global_mask | mask.ovrmask);
         if gate_off.is_none() {
-            self.cache.lock().insert(_id, granted_perms.clone());
+            self.cache.lock().insert(
+                _id,
+                CachedPerms {
+                    perms: granted_perms,
+                    expires,
+                },
+            );
         }
         granted_perms
     }
@@ -288,6 +367,11 @@ impl SecCtxMgr {
 
         // look through the other attached contexts to see if any of them match
         for (_, ctx) in &self.inner.lock().inactive {
+            // a revoked context is never a candidate, for any access.
+            if ctx.is_revoked() {
+                trace!("REVOKED bit set, skipping context.");
+                continue;
+            }
             if active_gated && ctx.id() == KERNEL_SCTX {
                 trace!("GATED bit set on the active context, refusing to fall into KERNEL_SCTX.");
                 continue;
@@ -351,17 +435,32 @@ impl SecCtxMgr {
 
         let mut inner = self.inner.lock();
 
+        // a revoked context can't be entered, by an explicit switch or a fault.
+        if inner.inactive.get(&id).is_some_and(|ctx| ctx.is_revoked()) {
+            return SwitchResult::NotAttached;
+        }
+
         if let Some(mut ctx) = inner.inactive.remove(&id) {
             core::mem::swap(&mut ctx, &mut inner.active);
 
             *self.active_id.lock() = id;
-            // ctx now holds the old active context
-            inner.inactive.insert(ctx.id(), ctx);
+            // ctx now holds the old active context. If it was revoked while this thread ran in
+            // it, it is dropped here rather than kept attached.
+            if !ctx.is_revoked() {
+                inner.inactive.insert(ctx.id(), ctx);
+            }
             current_memory_context().map(|mc| mc.switch_to(id));
             SwitchResult::Switched
         } else {
             SwitchResult::NotAttached
         }
+    }
+
+    /// Detach an inactive context. The active context can't be detached this way; revocation
+    /// handles that case by emptying its page tables, so the next access faults it out (see
+    /// [`revoke`]). Returns whether `id` was attached and inactive.
+    pub fn detach(&self, id: ObjID) -> bool {
+        self.inner.lock().inactive.remove(&id).is_some()
     }
 
     /// Attach a security context.
@@ -395,6 +494,37 @@ impl Clone for SecCtxMgr {
             active_id: Spinlock::new(active_id),
         }
     }
+}
+
+/// Make the revocation of `ctx` immediate. The caller has checked that the context object carries
+/// `SecCtxFlags::REVOKED`, which already stops every new grant through it (see
+/// [`SecurityContext::lookup`]). This removes what was granted before:
+///
+/// 1. drops the context's cached lookup results;
+/// 2. detaches it from every thread that has it attached but not active;
+/// 3. in every address space, unmaps everything from the page tables kept for this context, so
+///    a thread that is currently running in it faults on its next access, and the fault-time
+///    search (which skips revoked contexts) moves it to another context.
+pub fn revoke(ctx: &SecurityContextRef) {
+    let id = ctx.id();
+    if id == KERNEL_SCTX {
+        return;
+    }
+    ctx.clear_cache();
+
+    let mut contexts: Vec<crate::memory::context::ContextRef> = Vec::new();
+    for thread in all_threads() {
+        thread.secctx.detach(id);
+        if let Some(mc) = thread.memory_context()
+            && !contexts.iter().any(|seen| Arc::ptr_eq(seen, mc))
+        {
+            contexts.push(mc.clone());
+        }
+    }
+    for mc in contexts {
+        mc.invalidate_sctx(id);
+    }
+    trace!("revoked security context {id}");
 }
 
 struct GlobalSecCtxMgr {

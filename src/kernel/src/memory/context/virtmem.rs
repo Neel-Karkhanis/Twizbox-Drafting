@@ -220,6 +220,24 @@ impl VirtContext {
         }
     }
 
+    /// Unmap every object mapping from the page tables this address space keeps for `sctx`,
+    /// leaving every other security context's page tables alone. Used when a context is revoked:
+    /// pages that were mapped while it was active stay reachable through its page tables for as
+    /// long as a thread keeps running in it, so they have to go. A thread still active in it
+    /// re-faults, and the fault-time check (which refuses revoked contexts) moves it out.
+    ///
+    /// Takes the regions lock before the secctx lock, the same order as `invalidate_object`.
+    pub fn invalidate_sctx(&self, sctx: ObjID) {
+        let slots = self.regions.lock();
+        let arches = self.secctx.lock();
+        let Some(arch) = arches.get(&sctx) else {
+            return;
+        };
+        for info in slots.mappings() {
+            arch.unmap(info.mapping_cursor(0, MAX_SIZE));
+        }
+    }
+
     pub fn register_sctx(&self, sctx: ObjID, arch: ArchContext) {
         let mut secctx = self.secctx.lock();
         if secctx.contains_key(&sctx) {

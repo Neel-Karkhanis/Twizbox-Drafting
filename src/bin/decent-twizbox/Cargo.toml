@@ -14,30 +14,17 @@ serde_json = "1"
 ureq = { version = "3.3.0", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
-# For the `encrypt` tool's key object: the key itself lives in a persistent
-# Twizzler object (see agent::tools::encrypt), never in a model-supplied
-# string, so the crate needs the object API rather than just running as a
-# plain host process.
+# Object API: security contexts, capabilities, and the attack primitives
+# (agent::tools::{sctx, attack}) all work on Twizzler objects directly.
 twizzler = { workspace = true }
 twizzler-abi = { path = "../../lib/twizzler-abi" }
 twizzler-rt-abi = "0.99"
-# For --diagnose-sctx (agent::tools::sctx): SecCtx::try_from is the only way
-# to observe a failed security-context resolution without the process
-# aborting -- see the doc comment on `sctx::diagnose`. Everything this crate
-# uses from it (`SecCtx`, `SecureBuilderExt`, `SigningKey::new_keypair`, ...)
-# sits behind its `user` feature; the workspace declares the dependency with
+# Security contexts and capabilities (agent::tools::sctx, and the credential
+# system). Everything this crate uses from it (`SecCtx`, `Cap`, `SigningKey`,
+# ...) sits behind its `user` feature; the workspace declares the dependency with
 # default-features = false, and a full userspace build only got `user` via
 # feature unification with `sec`/the monitor. Declared here so a standalone
 # `cargo check -p twizbox` resolves the same API the image build does.
 twizzler-security = { workspace = true, features = ["user"] }
-# `std` for the same reason as `user` above: `--provision-key` calls
-# `.context()` on getrandom's error, which only implements `std::error::Error`
-# under `std`; the image build got that feature from unification alone.
-getrandom = { version = "0.2", features = ["std"] }
-# Scrubs key-byte residue (KeyBase::bytes, provisioning-path buffers) on
-# drop -- see agent::tools::encrypt. Plain `= [0u8; N]` assignments aren't
-# reliable here: LLVM is free to prove the write is dead (the buffer is
-# about to be deallocated and never read again) and elide it, which is
-# exactly the failure mode zeroize's volatile writes + compiler fence exist
-# to prevent.
-zeroize = "1"
+# The broker <-> agent channel (cred::channel).
+twizzler-queue = { workspace = true }

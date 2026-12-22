@@ -1,0 +1,8 @@
+[build]
+target = "x86_64-unknown-none"
+
+# Position-independent code with only RIP-relative addressing: the blob is
+# copied into a fresh object per task and runs wherever that object is mapped.
+# (Target rustflags take precedence over the repo root's build.rustflags.)
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=pic", "-C", "code-model=small"]

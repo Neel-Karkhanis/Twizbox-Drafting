@@ -53,6 +53,7 @@ members = [
 
     "src/bin/sec",
     "src/bin/decent-twizbox",
+    "src/bin/twizbox-broker",
 
     #"src/bin/etl_twizzler",
     #"src/bin/test-tiny-http",
@@ -147,7 +148,8 @@ initrd = [
     "crate:lltest",
     "crate:femto",
     "crate:net-test",
-    "crate:twizbox"
+    "crate:twizbox",
+    "crate:twizbox-broker"
 ]
 
 [workspace.metadata.third-party]

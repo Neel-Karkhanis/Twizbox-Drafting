@@ -5,7 +5,8 @@ use twizzler::object::{Object, ObjectBuilder, RawObject, TypedObject};
 use twizzler_abi::{
     object::{ObjID, Protections},
     syscall::{
-        sys_sctx_attach, sys_thread_active_sctx_id, sys_thread_set_active_sctx_id, ObjectCreate,
+        sys_sctx_attach, sys_sctx_revoke, sys_thread_active_sctx_id,
+        sys_thread_set_active_sctx_id, ObjectCreate,
     },
 };
 use twizzler_rt_abi::{
@@ -144,6 +145,23 @@ impl SecCtx {
     /// is not implemented yet
     pub fn insert_del(&mut self, _del: Del) -> Result<(), TwzError> {
         unimplemented!()
+    }
+
+    /// Revoke this `SecCtx`, permanently.
+    ///
+    /// Writes `SecCtxFlags::REVOKED` into the context object, which already stops every new grant
+    /// through it (the kernel reads the flag live), then calls `sys_sctx_revoke` to make it
+    /// immediate: the kernel detaches it from every thread and unmaps everything that was mapped
+    /// through it. Requires write access to the context object, so only its owner (e.g. the
+    /// credential broker) can revoke it.
+    pub fn revoke(&self) -> Result<(), TwzError> {
+        let mut tx = self.uobj.clone().into_tx()?;
+        {
+            let mut base = tx.base_mut();
+            base.flags |= SecCtxFlags::REVOKED;
+        }
+        tx.commit()?;
+        sys_sctx_revoke(self.id())
     }
 
     /// Returns the `ObjID` of this `SecCtx`.

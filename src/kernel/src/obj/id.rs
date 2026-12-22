@@ -82,6 +82,15 @@ fn verify_id(id: ObjID, nonce: u128, kuid: ObjID, flags: MetaFlags, def_prot: Pr
 }
 
 impl Object {
+    /// Whether `meta` is the metadata this object's ID was derived from: the ID is a hash of
+    /// (nonce, kuid, flags, default_prot), so metadata rewritten after creation -- e.g. to point
+    /// `kuid` at a different verifying key -- no longer matches. Unlike [`Object::check_id`],
+    /// this checks the snapshot it is given rather than a cached first read, so a caller can use
+    /// it on exactly the metadata it is about to trust.
+    pub fn meta_matches_id(&self, meta: &twizzler_abi::meta::MetaInfo) -> bool {
+        verify_id(self.id, meta.nonce.0, meta.kuid, meta.flags, meta.default_prot)
+    }
+
     pub fn check_id(self: &ObjectRef) -> (bool, Protections) {
         *self.verified_id.call_once(|| loop {
             let meta = self.read_meta(true);

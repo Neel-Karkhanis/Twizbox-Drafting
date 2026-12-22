@@ -1,0 +1,16 @@
+[package]
+name = "twizbox-broker"
+version = "0.1.0"
+edition = "2024"
+
+# The trusted half of Twizbox: owns the terminal, the classifier and the
+# workspace signing key, and runs the untrusted agent (`twizbox --broker`) as a
+# child compartment. See `twizbox::cred` for the design.
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+twizbox = { path = "../decent-twizbox" }
+monitor-api = { workspace = true }
+twizzler = { workspace = true }
+twizzler-rt-abi = "0.99"

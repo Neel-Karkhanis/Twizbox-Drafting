@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use twizzler_abi::syscall::{ClockInfo, FemtoSeconds, FEMTOS_PER_NANO};
 
@@ -68,4 +69,22 @@ where
     let clk = Arc::new(clock);
     // Slot 1 is reserved for the best real-time clock; see register_clock above.
     TICK_SOURCES.lock()[1] = Some(clk);
+    HAVE_WALL_CLOCK.store(true, Ordering::Release);
+}
+
+/// Set once a real wall-clock source has been installed in slot 1. Until then (and on machines
+/// that never install one) slot 1 is just an alias of a monotonic tick source, whose readings are
+/// not unix time.
+static HAVE_WALL_CLOCK: AtomicBool = AtomicBool::new(false);
+
+/// Current wall-clock time in nanoseconds since the unix epoch, or `None` if this machine has no
+/// wall-clock source. Used to enforce capability expiry (`twizzler_security::Revoc`), which fails
+/// closed on `None`.
+pub fn wall_clock_nanos() -> Option<u128> {
+    if !HAVE_WALL_CLOCK.load(Ordering::Acquire) {
+        return None;
+    }
+    // Clone the source out so its read (rdtsc and arithmetic) happens outside the spinlock.
+    let clock = TICK_SOURCES.lock()[1].clone()?;
+    Some(clock.read().as_nanos())
 }

@@ -307,6 +307,11 @@ impl Thread {
         self.id.value()
     }
 
+    /// The memory context (address space) this thread runs in, if it has one.
+    pub fn memory_context(&self) -> Option<&ContextRef> {
+        self.memory_context.as_ref()
+    }
+
     #[track_caller]
     pub fn send_upcall(self: &ThreadRef, info: UpcallInfo) {
         if !self.is_current_thread() {

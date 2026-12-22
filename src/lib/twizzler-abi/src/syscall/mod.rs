@@ -66,6 +66,8 @@ pub enum Syscall {
     MapCtrl,
     /// Manage tracing
     Ktrace,
+    /// Make a security context's revocation immediate (see [sys_sctx_revoke]).
+    SctxRevoke,
     NumSyscalls,
 }
 
