@@ -20,7 +20,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use twizzler::object::{ObjID, ObjectBuilder};
+use twizzler::object::{ObjID, ObjectBuilder, RawObject};
 use twizzler_abi::object::NULLPAGE_SIZE;
 use twizzler_queue::{Queue, ReceiveFlags, SubmissionFlags};
 use twizzler_rt_abi::object::{MapFlags, ObjectHandle};

@@ -7401,19 +7401,30 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "getrandom 0.2.16",
  "libc",
  "regex",
  "serde",
  "serde_json",
  "twizzler",
  "twizzler-abi",
+ "twizzler-queue",
  "twizzler-rt-abi",
  "twizzler-security",
  "ureq",
  "uuid",
  "walkdir",
- "zeroize",
+]
+
+[[package]]
+name = "twizbox-broker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "monitor-api",
+ "twizbox",
+ "twizzler",
+ "twizzler-rt-abi",
 ]
 
 [[package]]
